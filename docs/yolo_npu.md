@@ -14,16 +14,21 @@ IMX577 colour camera (camera_id 0, 1920x1080@30, NV12, cam0_stream1)
   -> overlay (enable_overlay:=true), picked by overlay_mode:
        class (default) postprocess draws per-class colours -> /yoloe/overlay (rgb8)
        stock             YoloSegOverlayNode (all red)       -> /yoloe/overlay (bgr8)
+  -> scripts/lidar_overlay.py (/scan projected into the image)
+  -> /yoloe/overlay_lidar  (rgb8, range-coloured dots)
 ```
 
 Run:
 
 ```bash
 ros2 launch QB3rt yolo_npu.launch.py \
-    model:=/home/ubuntu/models/yoloe_lab_qa249.bin \
-    label_file:=/opt/qb3rt/install/share/QB3rt/config/yoloe_lab.yaml \
-    quant_params_file:=/opt/qb3rt/install/share/QB3rt/config/yoloe_lab_quant.yaml
+    model:=/home/ubuntu/models/yoloe_mission_qa250.bin \
+    label_file:=/opt/qb3rt/install/share/QB3rt/config/yoloe_mission.yaml \
+    quant_params_file:=/opt/qb3rt/install/share/QB3rt/config/yoloe_mission_quant.yaml
 ```
+
+(All three args are the defaults as of 2026-11-29, so a bare
+`ros2 launch QB3rt yolo_npu.launch.py` gets the same result.)
 
 `enable_camera:=false` if `cam0_stream1` is already published elsewhere.
 `qairt:=auto` is the default: the launch uses `/opt/qairt-2.50` when it is
@@ -59,6 +64,34 @@ overlay (found by crashing `YoloSegOverlayNode` on qb3rt-20, 2026-11-29):
   postprocess emits the full proto frame zeroed outside the box, matching
   the stock postprocessor's `crop_masks` behaviour.
 
+Both `/yoloe/detections` and `/yoloe/overlay` publish on **every** processed
+frame — empty arrays and unannotated frames included. Earlier revisions
+gated both on `dets`, so an empty scene produced a silent topic (blank
+RViz image display) and nothing for `lidar_overlay` to republish.
+
+## Lidar overlay (`enable_lidar_overlay:=true`)
+
+`scripts/lidar_overlay.py` subscribes `/scan` + `/yoloe/overlay` and
+republishes `/yoloe/overlay_lidar` with each valid lidar return drawn as a
+range-coloured dot (jet LUT: red near -> blue far over `range_max`,
+default 4.0 m; `dot_radius` 3 px). Runs automatically whenever
+`enable_overlay:=true`; `enable_lidar_overlay:=false` disables it.
+Point it at the un-annotated feed instead with
+`-p image_topic:=/resized_image`.
+
+Extrinsics: the IMX577 (`cam0_stream1`) is **not** in the URDF/TF tree, so
+the node broadcasts a static `base_link -> cam0_stream1` transform itself.
+Defaults are measured on qb3rt-20 (camera is 6.5 cm left of the tracking
+camera, level): `cam_x=0.085, cam_y=0.081, cam_z=0.149` m, optical-frame
+convention (`cam_rpy` all zero). Intrinsics come from
+`cam0_stream1_camera_info` (fx=fy=1432.258, 1920x1080, no distortion) with
+a parameter fallback; the overlay's 1920x1080->640x640 stretch is a
+non-uniform scale, accounted for in the projection.
+
+Keep in mind the RPLIDAR is a single horizontal plane ~2 cm above the
+lens: every return draws on the *same line* of intersection across the
+image, and objects wholly above/below the plane are invisible to it.
+
 ## Model artifacts
 
 Models are AI Hub `yoloe_seg` exports (`yoloe-v8l-seg`, Ultralytics YOLOE)
@@ -67,19 +100,22 @@ compiled as `qnn_context_binary` for `Dragonwing RB3 Gen 2 Vision Kit`
 into the weights at export via `--prompt-text` — changing classes means
 re-exporting, not editing the label yaml.
 
-Three exports exist (in `~/QB3rt_rb3/models/` on the dev laptop):
+Current model (in `~/QB3rt_rb3/models/` on the dev laptop, deployed by
+`qb3rt_base` to `/home/ubuntu/models/`):
 
-- `yoloe_lab_qa249.bin` — lab vocab: door, hallway sign, trash bin,
-  fire extinguisher, person. Pair with `config/yoloe_lab.yaml` +
-  `yoloe_lab_quant.yaml`.
-- `yoloe_coco80_qa249.bin` — COCO-80. Pair with `yoloe_coco80.yaml` +
-  `yoloe_coco80_quant.yaml`.
 - `yoloe_mission_qa250.bin` — mission vocab: traffic cone, car,
   traffic light, pedestrian, cyclist, dog, cat. Pair with
   `config/yoloe_mission.yaml` + `yoloe_mission_quant.yaml`. QAIRT 2.50
   build, so it needs `/opt/qairt-2.50` (`qairt:=auto` handles that) — the
   system 2.49 runtime refuses it. Provenance (`export_default.log`,
   `metadata.json`) is alongside the bin in `~/QB3rt_rb3/models/yoloe_mission/`.
+
+(The old `yoloe_coco80_qa249.bin` / `yoloe_lab_qa249.bin` exports were removed
+from the units and from ansible staging on 2026-11-29: AI Hub retired 2.49 so
+they can't be rebuilt, and the coco80 blob in particular failed on qb3rt-20
+with "Failed to find graph yoloe_seg" under both the 2.49 and 2.50 runtimes.
+Their `config/yoloe_{coco80,lab}*.yaml` sidecars were dropped from the repo at
+the same time.)
 
 How the two `_qa249.bin` files were built (2026-10-09/11) and why the mission
 bin can't repeat it: a default
@@ -112,8 +148,7 @@ the YAML offset is the negated `zero_point`). Every yoloe_seg export so far
 
 ### Fleet deployment of the .bin files
 
-The three bins (`yoloe_coco80_qa249.bin`, `yoloe_lab_qa249.bin`,
-`yoloe_mission_qa250.bin`) are ~46 MB each and NOT in git — they stage
+The bin (`yoloe_mission_qa250.bin`, ~46 MB) is NOT in git — it stages
 through the qb3rt_base role exactly like the QAIRT debs:
 
 ```bash

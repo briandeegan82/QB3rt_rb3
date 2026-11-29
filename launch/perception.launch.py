@@ -1,8 +1,8 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription
-from launch.conditions import IfCondition, UnlessCondition
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution, PythonExpression
 from launch_ros.actions import ComposableNodeContainer, Node
 from launch_ros.descriptions import ComposableNode
 from launch_ros.parameter_descriptions import ParameterValue
@@ -14,8 +14,9 @@ def generate_launch_description():
 
     With enable_vio:=true (default) the camera feeds ORB-SLAM3 mono-inertial VIO
     (rb3_vio.launch.py), which publishes /vio/odometry for the robot_localization
-    EKF in odometry.launch.py. With enable_vio:=false it runs as a plain mono camera
-    (NV12 -> mono8 on /image_raw, no odometry).
+    EKF in odometry.launch.py. With enable_vio:=false the camera chain only exists
+    for remote viewing and is gated by enable_compressed (no camera at all when
+    that's false — the OV9282 chain costs ~2 cores + cam-server's ~800 MB RSS).
 
     This replaces the previous OAK-D-Lite / depthai_ros_driver_v3 VIO. The IMU that
     the VIO and EKF need (/imu/data) is started separately by base.launch.py
@@ -54,6 +55,9 @@ def generate_launch_description():
             # JPEG-compressed twin of /image_raw for remote RViz/camera
             # streaming — raw 720p mono8 is ~200 Mbps over Wi-Fi. Encoding is
             # on-demand (image_transport publishers idle with no subscriber).
+            # In non-VIO mode this flag gates the ENTIRE camera chain (capture +
+            # NV12->mono8 + republish): without VIO there is no on-device consumer
+            # of /image_raw, so remote streaming is its only purpose.
             DeclareLaunchArgument("enable_compressed", default_value="true"),
             DeclareLaunchArgument("settings_file", default_value=default_settings),
             DeclareLaunchArgument("camera_info_file", default_value=default_camera_info),
@@ -102,13 +106,19 @@ def generate_launch_description():
                     "cam_optical_frame": cam_optical_frame,
                 }.items(),
             ),
-            # Plain camera mode (no VIO): just OV9282 capture + NV12->mono8 on /image_raw.
+            # Plain camera mode (no VIO): OV9282 capture + NV12->mono8 on
+            # /image_raw, solely to feed remote viewers — only run it when
+            # compressed streaming is requested.
             ComposableNodeContainer(
                 name="rb3_camera_container",
                 namespace="",
                 package="rclcpp_components",
                 executable="component_container",
-                condition=UnlessCondition(enable_vio),
+                condition=IfCondition(
+                    PythonExpression(
+                        ["'", enable_vio, "' == 'false' and '", enable_compressed, "' == 'true'"]
+                    )
+                ),
                 composable_node_descriptions=[
                     ComposableNode(
                         package="qrb_ros_camera",
@@ -151,7 +161,11 @@ def generate_launch_description():
                     "-p", "output_topic:=image_raw",
                     "-p", ["use_sim_time:=", use_sim_time],
                 ],
-                condition=UnlessCondition(enable_vio),
+                condition=IfCondition(
+                    PythonExpression(
+                        ["'", enable_vio, "' == 'false' and '", enable_compressed, "' == 'true'"]
+                    )
+                ),
                 output="screen",
             ),
             # Compressed twin of /image_raw for remote streaming (both VIO and
@@ -171,12 +185,17 @@ def generate_launch_description():
             ),
             # Static mount TF for the plain-camera case (VIO case publishes its own in
             # rb3_vio.launch.py). Standard FLU-mount -> optical-axes rotation; the
-            # physical tilt lives in the URDF mount joint.
+            # physical tilt lives in the URDF mount joint. Only needed when the
+            # camera actually runs.
             Node(
                 package="tf2_ros",
                 executable="static_transform_publisher",
                 name="tracking_cam_static_tf",
-                condition=UnlessCondition(enable_vio),
+                condition=IfCondition(
+                    PythonExpression(
+                        ["'", enable_vio, "' == 'false' and '", enable_compressed, "' == 'true'"]
+                    )
+                ),
                 arguments=[
                     "--x", "0", "--y", "0", "--z", "0",
                     "--roll", "-1.5707963", "--pitch", "0", "--yaw", "-1.5707963",

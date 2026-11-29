@@ -44,5 +44,18 @@
       <SocketReceiveBufferSize min="16MB"/>
       <SocketSendBufferSize min="2MB"/>
     </Internal>
+    <!-- NOTE: IgnoredPartitions was considered for pinning raw image topics
+         (rt/image_nv12, rt/image_raw, rt/out*, rt/yoloe/overlay) to the device,
+         but REJECTED: CycloneDDS routes ALL inter-participant delivery through
+         DDSI, including same-host, so an ignored partition removes the topic
+         from discovery AND delivery entirely — the local nv12_to_mono8 ->
+         /image_raw -> republish chain received zero frames. There is no
+         per-topic "local-only" flag in CycloneDDS. Mitigation instead: the
+         camera chain only runs when explicitly enabled (enable_compressed or
+         VIO), and remote viewing goes through the lazy /image_raw/compressed
+         republisher. A remote client could still subscribe a raw topic over
+         Wi-Fi (~200 Mbps hazard on /image_raw) — accepted risk, documented in
+         RB3_STACK_REVIEW.md. -->
+
   </Domain>
 </CycloneDDS>

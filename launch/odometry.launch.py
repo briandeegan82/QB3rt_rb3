@@ -83,7 +83,13 @@ def generate_launch_description():
                         "publish_tf": False,
                         "base_frame_id": "base_footprint",
                         "odom_frame_id": "odom",
-                        "freq": 20.0,
+                        # Just below the measured ~9.95 Hz scan rate: with the
+                        # loop faster than scans, every no-new-scan iteration
+                        # logs "Waiting for laser_scans...." — a slower loop
+                        # instead finds a fresh scan already buffered, so the
+                        # warning never fires. Odometry still publishes once
+                        # per scan (worst case ~111 ms behind the stamp).
+                        "freq": 9.0,
                         # rf2o blocks on an initial pose before its first scan
                         # callback; seed from the wheel-model topic (it only
                         # reads the pose once at startup).

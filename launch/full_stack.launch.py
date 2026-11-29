@@ -48,6 +48,7 @@ def generate_launch_description():
     enable_nav = LaunchConfiguration("enable_nav")
     enable_vio = LaunchConfiguration("enable_vio")
     gate_slam_on_vio = LaunchConfiguration("gate_slam_on_vio")
+    enable_compressed = LaunchConfiguration("enable_compressed")
     params_file = LaunchConfiguration("params_file")
     use_rviz = LaunchConfiguration("use_rviz")
     rviz_config = LaunchConfiguration("rviz_config")
@@ -82,6 +83,12 @@ def generate_launch_description():
             # calibration motion. Off by default since VIO is off by default —
             # gating without VIO would just stall SLAM for slam_gate_timeout.
             DeclareLaunchArgument("gate_slam_on_vio", default_value="false"),
+            # Remote camera streaming (/image_raw/compressed). OFF by default:
+            # with VIO off the OV9282 chain (cam-server + capture + NV12->mono8 +
+            # JPEG republish) costs ~2 cores and ~1 GB RSS while producing frames
+            # no on-device node consumes — it only exists for remote viewing.
+            # Pass enable_compressed:=true to watch the camera feed.
+            DeclareLaunchArgument("enable_compressed", default_value="false"),
             # Nav2 params (defaults to QB3rt's tuned nav2.yaml for live SLAM).
             DeclareLaunchArgument("params_file", default_value=default_params),
             # RViz for map/scan/costmaps/goal (off by default; headless robots).
@@ -93,7 +100,11 @@ def generate_launch_description():
             # Scoped: the depthai driver sets the global `use_composition` launch
             # config to "true", which otherwise leaks into nav2's
             # navigation_launch.py and crashes it.
-            _qb3rt("perception.launch.py", {**sub, "enable_vio": enable_vio}, scoped=True),
+            _qb3rt(
+                "perception.launch.py",
+                {**sub, "enable_vio": enable_vio, "enable_compressed": enable_compressed},
+                scoped=True,
+            ),
             # Sensor fusion (robot_localization EKF -> odom->base_footprint).
             _qb3rt("odometry.launch.py", sub),
             # LIDAR SLAM (RPLIDAR + slam_toolbox -> map->odom); base, odometry and

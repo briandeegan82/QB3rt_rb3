@@ -306,8 +306,6 @@ class YoloeSegPostprocess(Node):
 
         keep = (scores >= self._score_thres) & (bw >= 1.0) & (bh >= 1.0)
         idx = np.nonzero(keep)[0]
-        if idx.size == 0:
-            return
         # Per-class NMS.
         kept = []
         for c in np.unique(classes[idx]):
@@ -316,8 +314,6 @@ class YoloeSegPostprocess(Node):
         kept = np.asarray(
             sorted(kept, key=lambda i: -scores[i])[: self._max_det], dtype=int
         )
-        if kept.size == 0:
-            return
 
         protos_flat = protos.reshape(protos.shape[0], -1)  # [32, H*W]
 
@@ -375,7 +371,7 @@ class YoloeSegPostprocess(Node):
         self._det_count += len(out.array)
         self._pub.publish(out)
 
-        if self._overlay_pub is not None and dets:
+        if self._overlay_pub is not None:
             frame = self._find_frame(msg.header.stamp)
             if frame is not None:
                 ov = Image()

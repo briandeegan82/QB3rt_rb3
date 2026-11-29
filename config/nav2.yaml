@@ -35,6 +35,9 @@ bt_navigator:
 
 controller_server:
   ros__parameters:
+    # Read the fused EKF odom like bt_navigator/velocity_smoother — the Nav2
+    # default "odom" would consume the open-loop dead-reckoning /odom instead.
+    odom_topic: /odometry/filtered
     # 15 Hz is ample for a ~0.25 m/s robot and saves CPU vs the stock 20 Hz.
     controller_frequency: 15.0
     min_x_velocity_threshold: 0.001
@@ -161,10 +164,12 @@ local_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
-        # 0.18: ~4 cm margin over the ~0.138 m circumscribed radius (diagonal
-        # corner). Was 0.25 — shrinks the halo so the robot drives closer to
-        # walls. Don't go below 0.14 or the planner can clip corners.
-        inflation_radius: 0.18
+        # 0.10 per request 2026-11-29 — BELOW the ~0.138 m circumscribed
+        # radius (diagonal corner), so the cost at the corner distance is
+        # no longer lethal and the planner can clip corners in narrow gaps.
+        # Was 0.18 (~4 cm margin). Raise back toward 0.14+ if corner
+        # collisions appear.
+        inflation_radius: 0.10
       # Send only deltas (full costmap each cycle is heavy over the wifi link).
       always_send_full_costmap: False
 
@@ -209,7 +214,7 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
-        inflation_radius: 0.18   # see local_costmap note; floor is ~0.14 m
+        inflation_radius: 0.10   # see local_costmap note; below circumscribed ~0.14 m — corner clipping possible
       always_send_full_costmap: False
 
 planner_server:

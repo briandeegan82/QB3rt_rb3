@@ -1,9 +1,9 @@
-# robot_localization EKF for the QB3rt AGV — RF2O-only odometry.
+# robot_localization EKF for the QB3rt AGV — RF2O + IMU-yaw-rate odometry.
 #
-# The default odometry config: RF2O laser scan-matching is the single motion
-# source (/odom_rf2o, x/y/yaw differential). Wheel /odom vx, ORB-SLAM3 VIO
-# and the IMU yaw rate are NOT fused (see config/ekf.yaml for the full
-# wheel+VIO+RF2O+IMU fusion if you want it back via
+# The default odometry config: RF2O laser scan-matching is the motion
+# source (/odom_rf2o, x/y/yaw differential) and the RB3 IMU supplies the yaw
+# RATE. Wheel /odom vx and ORB-SLAM3 VIO are NOT fused (see config/ekf.yaml
+# for the full wheel+VIO+RF2O+IMU fusion if you want it back via
 # odometry.launch.py ekf_config:=.../ekf.yaml).
 #
 # RF2O is the translation primary in the full config too: scan-to-scan
@@ -14,15 +14,23 @@
 # Fused DIFFERENTIALLY (x/y/yaw deltas only): RF2O's absolute pose drifts
 # and its origin is the boot pose, so absolute pose would fight the map
 # frame; slam_toolbox's map->odom owns the correction, as REP-105 intends.
-# With no yaw-rate source, heading comes purely from RF2O's scan-matched
-# rotation deltas at ~20 Hz.
+# Heading comes from the IMU yaw RATE (fused continuously) plus RF2O's
+# scan-matched rotation deltas.
 #
-# Caveats of running RF2O alone (re-enable ekf.yaml if these bite):
+# The IMU yaw RATE was tried as the "keep the filter publishing" input
+# (robot_localization only republishes when a measurement advances the state
+# stamp) — REVERTED 2026-11-29: the ICM-42688's ~0.003 rad/s gyro bias
+# integrates straight into yaw between the ~10 Hz RF2O corrections
+# (measured ~0.15 deg/s heading drift while stationary — Nav2 costmaps
+# smear and the controller misbehaves). permit_corrected_publication:=true
+# below achieves the same 20 Hz output/fresh TF with NO gyro input: the
+# EKF republishes its predicted state every cycle instead of suppressing
+# cycles with no new measurement.
+#
+# Caveats of running without wheel vx / VIO (re-enable ekf.yaml if these bite):
 #   - Featureless geometry (long blank corridors, wide open floors)
-#     degenerates scan matching — previously the wheel vx + gyro carried
-#     those stretches.
-#   - No gyro yaw rate: rotation observability depends entirely on scan
-#     match quality; fast yaw in sparse scenes can lag.
+#     degenerates scan matching — previously the wheel vx carried those
+#     stretches.
 #
 # Output: continuous odom->base_footprint TF. slam_toolbox supplies map->odom.
 ekf_filter_node:
@@ -32,6 +40,12 @@ ekf_filter_node:
     sensor_timeout: 0.1
     two_d_mode: true              # planar AGV: zero out z/roll/pitch
     publish_tf: true
+    # Republish every cycle at `frequency` even when no measurement arrived
+    # (default false would cap output at the ~10 Hz RF2O rate and let TF go
+    # stale past Nav2's 0.1 s tolerances). Predicted-state repeats are what
+    # we want — the alternative, fusing the 200 Hz IMU yaw rate for stamp
+    # advancement, drifts heading ~9 deg/min on this gyro's bias.
+    permit_corrected_publication: true
 
     map_frame: map
     odom_frame: odom
@@ -54,3 +68,11 @@ ekf_filter_node:
     # NO pose_rejection_threshold: RF2O publishes ~zero covariance, so at
     # 3sigma every honest scan-match delta reads as a huge innovation and
     # the whole source was silently gated out (2026-07-28, see ekf.yaml).
+
+    # --- RB3 IMU: NOT fused ---
+    # The ICM-42688 is 6-axis (no magnetometer). Absolute yaw is gyro-integrated
+    # (drifts, arbitrary origin) and even the yaw RATE carries ~0.003 rad/s of
+    # bias that integrates into heading between RF2O corrections. Wheel /odom
+    # vx is likewise unfused — see ekf.yaml for the wheel+VIO+RF2O+IMU config
+    # (odometry.launch.py ekf_config:=.../ekf.yaml) if a fusion source for
+    # degenerate scan-matching stretches is needed again.

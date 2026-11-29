@@ -56,6 +56,7 @@ def _nodes(context):
     overlay_on = (
         LaunchConfiguration("enable_overlay").perform(context).lower() == "true"
     )
+    lidar_overlay = LaunchConfiguration("enable_lidar_overlay")
     overlay_mode = LaunchConfiguration("overlay_mode").perform(context)
     if overlay_on and overlay_mode not in ("class", "stock"):
         raise RuntimeError(
@@ -164,7 +165,7 @@ def _nodes(context):
         components.append(overlay)
 
     container_env = env if env else {}
-    return [
+    actions = [
         LogInfo(msg=f"yolo_npu: QAIRT backend {backend} (qairt:={qairt_arg})"),
         ComposableNodeContainer(
             name="yoloe_npu_container",
@@ -192,6 +193,25 @@ def _nodes(context):
             output="screen",
         ),
     ]
+    if overlay_on:
+        # Draw projected /scan points on the detection overlay ->
+        # /yoloe/overlay_lidar. lidar_overlay.py also broadcasts the static
+        # base_link -> cam0_stream1 TF from its cam_* params.
+        actions.append(
+            ExecuteProcess(
+                cmd=[
+                    "python3",
+                    PathJoinSubstitution(
+                        [FindPackageShare("QB3rt"), "scripts",
+                         "lidar_overlay.py"]
+                    ),
+                    "--ros-args",
+                ],
+                output="screen",
+                condition=IfCondition(lidar_overlay),
+            )
+        )
+    return actions
 
 
 def generate_launch_description():
@@ -228,10 +248,10 @@ def generate_launch_description():
     from the same stack. The resolved backend is logged at startup.
 
       ros2 launch QB3rt yolo_npu.launch.py \\
-          model:=/home/ubuntu/models/yoloe_coco80_qa249.bin \\
-          label_file:=.../config/yoloe_coco80.yaml
+          model:=/home/ubuntu/models/yoloe_mission_qa250.bin \\
+          label_file:=.../config/yoloe_mission.yaml
 
-    For the lab-vocab model use yoloe_lab_qa249.bin + yoloe_lab.yaml. The vocabulary
+    For the lab-vocab model use yoloe_lab_*.bin + yoloe_lab.yaml. The vocabulary
     is baked into the .bin at export time (--prompt-text); label_file must list
     the same classes in the same order.
     """
@@ -251,20 +271,20 @@ def generate_launch_description():
             ),
             DeclareLaunchArgument(
                 "model",
-                default_value="/home/ubuntu/models/yoloe_coco80_qa249.bin",
+                default_value="/home/ubuntu/models/yoloe_mission_qa250.bin",
                 description="AI Hub yoloe_seg qnn_context_binary (.bin) path",
             ),
             DeclareLaunchArgument(
                 "label_file",
                 default_value=PathJoinSubstitution(
-                    [FindPackageShare("QB3rt"), "config", "yoloe_coco80.yaml"]
+                    [FindPackageShare("QB3rt"), "config", "yoloe_mission.yaml"]
                 ),
                 description="ultralytics-style names yaml matching the baked vocab",
             ),
             DeclareLaunchArgument(
                 "quant_params_file",
                 default_value=PathJoinSubstitution(
-                    [FindPackageShare("QB3rt"), "config", "yoloe_coco80_quant.yaml"]
+                    [FindPackageShare("QB3rt"), "config", "yoloe_mission_quant.yaml"]
                 ),
                 description="Per-tensor scale/offset for the quantized .bin "
                 "(from qnn-context-binary-utility --json_file); must match model.",
@@ -272,6 +292,12 @@ def generate_launch_description():
             DeclareLaunchArgument("score_thres", default_value="0.25"),
             DeclareLaunchArgument("iou_thres", default_value="0.45"),
             DeclareLaunchArgument("enable_overlay", default_value="false"),
+            DeclareLaunchArgument(
+                "enable_lidar_overlay",
+                default_value="true",
+                description="When the overlay is on, also publish "
+                "/yoloe/overlay_lidar with projected /scan points.",
+            ),
             DeclareLaunchArgument(
                 "overlay_mode",
                 default_value="class",

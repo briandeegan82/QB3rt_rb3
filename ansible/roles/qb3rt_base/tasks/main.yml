@@ -414,9 +414,9 @@
     (qb3rt_base_qairt250_staged.results | selectattr('stat.exists') | list)
 
 # --- YOLOE model artifacts ----------------------------------------------------
-# AI Hub yoloe_seg context binaries (V68). The coco80/lab bins are QAIRT 2.49
-# builds; yoloe_mission_qa250.bin is a QAIRT 2.50 build and runs via the
-# side-by-side runtime staged by the qairt250 block above (qairt:=auto).
+# AI Hub yoloe_seg context binaries (V68). Only QAIRT 2.50 builds are staged:
+# AI Hub dropped 2.49 so old qa249 exports can't be rebuilt, and the legacy
+# coco80 .bin fails to instantiate its graph on the units anyway.
 # Not in git (~140 MB) — stage them once on the control host:
 #   ansible/roles/qb3rt_base/files/yoloe/fetch-yoloe-models.sh
 # The matching vocab/quant sidecars (config/yoloe_*.yaml) ship in the QB3rt
@@ -427,8 +427,6 @@
   delegate_to: localhost
   register: qb3rt_base_yoloe_staged
   loop:
-    - yoloe_coco80_qa249.bin
-    - yoloe_lab_qa249.bin
     - yoloe_mission_qa250.bin
 
 - name: Ensure /home/ubuntu/models exists (ubuntu-owned)
