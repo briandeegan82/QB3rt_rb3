@@ -13,7 +13,7 @@ from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.substitutions import FindPackageShare
 
 
-_default_ekf = PathJoinSubstitution([FindPackageShare("QB3rt"), "config", "ekf_imu_only.yaml"])
+_default_ekf = PathJoinSubstitution([FindPackageShare("QB3rt"), "config", "ekf_rf2o.yaml"])
 
 
 def generate_launch_description():

@@ -142,6 +142,8 @@ drives to it unassisted.
 
 ### Stage 8 — Stretch (optional, bonus)
 Fuse ORB-SLAM3 VIO into the EKF through the provided health-gated bridge.
+VIO is opt-in: relaunch with `enable_vio:=true gate_slam_on_vio:=true` and
+`ekf_config:=.../ekf.yaml` (the default `ekf_rf2o.yaml` fuses RF2O only).
 Initialize with smooth translational motion (rotation-only motion cannot
 converge a mono-inertial estimate). Compare `/odometry/filtered` drift with
 and without VIO.

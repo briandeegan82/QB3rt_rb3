@@ -46,6 +46,7 @@ def generate_launch_description():
     use_sim_time = LaunchConfiguration("use_sim_time")
     enable_base_driver = LaunchConfiguration("enable_base_driver")
     enable_nav = LaunchConfiguration("enable_nav")
+    enable_vio = LaunchConfiguration("enable_vio")
     gate_slam_on_vio = LaunchConfiguration("gate_slam_on_vio")
     params_file = LaunchConfiguration("params_file")
     use_rviz = LaunchConfiguration("use_rviz")
@@ -70,11 +71,17 @@ def generate_launch_description():
             # Set enable_nav:=false to run everything EXCEPT Nav2 on the robot,
             # when Nav2 runs remotely on the laptop (QB3rt/laptop/README.md).
             DeclareLaunchArgument("enable_nav", default_value="true"),
+            # ORB-SLAM3 mono-inertial VIO (OV9282 -> /vio/odometry). OFF by
+            # default: RF2O is the single fused odometry source
+            # (ekf_rf2o.yaml). Set true (with gate_slam_on_vio:=true) for the
+            # VIO-augmented pipeline — also needs ekf_config on
+            # odometry.launch.py, e.g. config/ekf.yaml.
+            DeclareLaunchArgument("enable_vio", default_value="false"),
             # Hold slam_toolbox until ORB-SLAM3 VIO has finished its init ritual
             # (latched /vio/ready), so the map isn't built from the start-up VIO
-            # calibration motion. On by default: full_stack always runs VIO. If
-            # VIO is disabled it simply falls back to slam_gate_timeout.
-            DeclareLaunchArgument("gate_slam_on_vio", default_value="true"),
+            # calibration motion. Off by default since VIO is off by default —
+            # gating without VIO would just stall SLAM for slam_gate_timeout.
+            DeclareLaunchArgument("gate_slam_on_vio", default_value="false"),
             # Nav2 params (defaults to QB3rt's tuned nav2.yaml for live SLAM).
             DeclareLaunchArgument("params_file", default_value=default_params),
             # RViz for map/scan/costmaps/goal (off by default; headless robots).
@@ -82,10 +89,11 @@ def generate_launch_description():
             DeclareLaunchArgument("rviz_config", default_value=default_rviz),
             # Foundation: robot description/TF + (optional) WAVE-ROVER bridge.
             _qb3rt("base.launch.py", {**common, "enable_base_driver": enable_base_driver}),
-            # Perception (OAK-D camera / VIO source). Scoped: the depthai driver
-            # sets the global `use_composition` launch config to "true", which
-            # otherwise leaks into nav2's navigation_launch.py and crashes it.
-            _qb3rt("perception.launch.py", sub, scoped=True),
+            # Perception (OV9282 camera; ORB-SLAM3 VIO only with enable_vio:=true).
+            # Scoped: the depthai driver sets the global `use_composition` launch
+            # config to "true", which otherwise leaks into nav2's
+            # navigation_launch.py and crashes it.
+            _qb3rt("perception.launch.py", {**sub, "enable_vio": enable_vio}, scoped=True),
             # Sensor fusion (robot_localization EKF -> odom->base_footprint).
             _qb3rt("odometry.launch.py", sub),
             # LIDAR SLAM (RPLIDAR + slam_toolbox -> map->odom); base, odometry and

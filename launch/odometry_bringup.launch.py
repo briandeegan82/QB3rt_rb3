@@ -49,9 +49,10 @@ def generate_launch_description():
             # Wheels must move for teleop / laptop Nav2, and their vx feeds the
             # EKF (and the metric-convergence gate needs /odom), so on by default.
             DeclareLaunchArgument("enable_base_driver", default_value="true"),
-            # ORB-SLAM3 VIO on by default (the EKF's odom1). Set false for a
-            # wheel+gyro-only odom (pair with ekf_config:=ekf_imu_only.yaml).
-            DeclareLaunchArgument("enable_vio", default_value="true"),
+            # ORB-SLAM3 VIO off by default — RF2O is the single fused source
+            # (ekf_rf2o.yaml). Set true and pass ekf_config:=ekf.yaml for the
+            # VIO-augmented pipeline.
+            DeclareLaunchArgument("enable_vio", default_value="false"),
             # Foundation: robot description/TF + WAVE-ROVER driver + RB3 IMU.
             _inc(
                 "base.launch.py",

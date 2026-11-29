@@ -12,7 +12,7 @@ def generate_launch_description():
 
     Stack:
       base        robot description/TF + WAVE-ROVER bridge
-      odometry    robot_localization EKF (IMU yaw rate only; ekf_imu_only.yaml)
+      odometry    robot_localization EKF (RF2O scan-match only; ekf_rf2o.yaml)
       lidar_slam  RPLIDAR C1 + slam_toolbox -> map->odom
       nav         Nav2 navigation-only (slam_toolbox owns map and map->odom)
 
@@ -33,7 +33,7 @@ def generate_launch_description():
         [FindPackageShare("QB3rt"), "config", "nav2.yaml"]
     )
     default_ekf = PathJoinSubstitution(
-        [FindPackageShare("QB3rt"), "config", "ekf_imu_only.yaml"]
+        [FindPackageShare("QB3rt"), "config", "ekf_rf2o.yaml"]
     )
     default_rviz = PathJoinSubstitution(
         [FindPackageShare("nav2_bringup"), "rviz", "nav2_default_view.rviz"]
@@ -45,7 +45,7 @@ def generate_launch_description():
             DeclareLaunchArgument("use_sim_time", default_value="false"),
             DeclareLaunchArgument("enable_base_driver", default_value="true"),
             DeclareLaunchArgument("params_file", default_value=default_params),
-            # IMU-only EKF by default (no VIO in this stack). Override with
+            # RF2O-only EKF by default (no VIO in this stack). Override with
             # ekf.yaml to re-enable VIO if you attach the camera later.
             DeclareLaunchArgument("ekf_config", default_value=default_ekf),
             DeclareLaunchArgument("use_rviz", default_value="false"),

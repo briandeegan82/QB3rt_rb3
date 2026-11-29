@@ -24,7 +24,7 @@ RB3 IMU -----/imu/data-------------------/
 What each part does:
 
 - **slam_toolbox** owns `map → odom`, as in Part 1. Nav2 does not localise in this setup: no AMCL, no saved map.
-- **EKF** owns `odom → base_footprint`. Use the full filter (`ekf.yaml`: wheel vx, rf2o, IMU yaw rate). The IMU-only filter barely translates, and Nav2 then thinks the robot never reaches the goal.
+- **EKF** owns `odom → base_footprint`. The default filter is RF2O-only (`ekf_rf2o.yaml`: scan-matched x/y/yaw deltas). For the full fusion (`ekf.yaml`: wheel vx, rf2o, VIO, IMU yaw rate) pass `ekf_config:=.../ekf.yaml`. The IMU-only filter barely translates, and Nav2 then thinks the robot never reaches the goal.
 - **Global costmap** is the slam_toolbox map plus live scan obstacles, inflated. The planner searches it for a path from the robot to the goal.
 - **Local costmap** is a 3 m × 3 m window around the robot, built from `/scan` only. The controller uses it to follow the path without hitting anything.
 - **RotationShimController** turns the robot to face the path first if it points more than about 45° away. It then hands over to **Regulated Pure Pursuit (RPP)**, which steers toward a point a lookahead distance along the path and slows down on tight curves and near the goal.

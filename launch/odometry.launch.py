@@ -8,20 +8,21 @@ from launch_ros.substitutions import FindPackageShare
 
 
 def generate_launch_description():
-    """Sensor fusion: robot_localization EKF fusing calibrated wheel odometry
-    (/odom, vx only), RF2O laser odometry (/odom_rf2o, x/y/yaw differential),
-    ORB-SLAM3 VIO (/vio/odometry, x/y/yaw differential, health-gated in the
-    relay) and the RB3 IMU (/imu/data, yaw rate) into a continuous
-    odom->base_footprint transform. VIO is fused as odom1; the relay
-    (scripts/orbslam3_pose_to_odom.py) suppresses its output while VIO is not
-    gravity-aligned, so the EKF coasts on wheel+gyro when VIO is unhealthy
-    (see config/ekf.yaml's odom1 block for the history — VIO was removed
-    2026-07-13, re-fused health-gated 2026-07-18).
+    """Sensor fusion: robot_localization EKF -> continuous
+    odom->base_footprint transform.
 
-    RF2O (odom2) is started here because the EKF consumes its output: it is a
+    Default odometry is RF2O ONLY (config/ekf_rf2o.yaml): scan-match deltas
+    (x/y/yaw) from /odom_rf2o are the single fused source — measured motion,
+    not a command model. To bring back the full wheel vx + ORB-SLAM3 VIO +
+    RF2O + gyro fusion pass ekf_config:=<pkg>/config/ekf.yaml; a unit without
+    a lidar can fall back to ekf_imu_only.yaml. The source files document the
+    per-source rationale (ekf.yaml) and the RF2O-only caveats
+    (ekf_rf2o.yaml).
+
+    RF2O is started here because the EKF consumes its output: it is a
     prebuilt binary merged into the overlay (no apt package for Jazzy —
     deploy/update_project.sh and the qb3rt_base role install it). Set
-    enable_rf2o:=false on a unit missing the binary or whose lidar is absent.
+    enable_rf2o:=false only if you also pass a non-RF2O ekf_config.
 
     The other sensor sources are started elsewhere: the RB3 IMU (/imu/data)
     and wheel driver by base.launch.py (which this includes when bringup_base is
@@ -48,13 +49,13 @@ def generate_launch_description():
             # is started elsewhere.
             DeclareLaunchArgument("enable_base_driver", default_value="false"),
             # Scan-match odometry (rf2o_laser_odometry) -> /odom_rf2o, fused by
-            # the EKF as odom2. Needs /scan from a running RPLIDAR. Disable on
+            # the EKF as odom0. Needs /scan from a running RPLIDAR. Disable on
             # units without the binary installed or without a lidar.
             DeclareLaunchArgument("enable_rf2o", default_value="true"),
             DeclareLaunchArgument(
                 "ekf_config",
                 default_value=PathJoinSubstitution(
-                    [FindPackageShare("QB3rt"), "config", "ekf.yaml"]
+                    [FindPackageShare("QB3rt"), "config", "ekf_rf2o.yaml"]
                 ),
             ),
             IncludeLaunchDescription(
