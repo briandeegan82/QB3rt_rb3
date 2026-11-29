@@ -40,9 +40,10 @@ need `base-config` + payload + probe to reach current standard.
 | 28 | even | yes | pinned 2026-11-12 (first capture — conf serials were blank) | done | done | done | `drive_inverted=false, lidar_yaw=π` | **fully provisioned** — provisioned entirely over phone hotspot (`Brians iPhone` at 172.20.10.2; stamp's EVEN switch dropped it, self-healed via pre-armed rejoin timer — no UART needed); serials identified without unplugging — ttyUSB1 answered RPLIDAR GET_INFO (same port order as 20/26/27/29/30/32); `ROS_NET_EVEN` staged at `.2.28`, `ROS_NET_5` staged at `.2.28` prio 20 + DDS peer; probe verified by eye (forward + CCW + verify pulse forward); **IMU-x flipped vs body-x** (probe trusted lidar delta — accel −0.33 during forward motion); lidar rear-facing |
 | 29 | odd  | yes | pinned 2026-11-06 (first capture — conf serials were blank) | done | done | done | `drive_inverted=false, lidar_yaw=π` | **fully provisioned** — provisioned entirely over phone hotspot (`Brians iPhone` at 172.20.10.2; stamp's ODD switch dropped it, recovered via UART, autoconnect re-enabled); serials identified without unplugging — ttyUSB1 answered RPLIDAR GET_INFO (same port order as 20/26/27); `ROS_NET_ODD` staged at `.1.29`; probe verified by eye (forward + CCW + verify pulse forward); lidar rear-facing |
 | 30 | even | yes | pinned 2026-11-06 (first capture — new conf created) | done | done | done | `drive_inverted=false, lidar_yaw=π` | **fully provisioned** — provisioned entirely over phone hotspot (`Brians iPhone` at 172.20.10.2; stamp's EVEN switch dropped it, recovered via UART, autoconnect re-enabled); serials identified without unplugging — ttyUSB1 answered RPLIDAR GET_INFO (same port order as 20/26/27/29); `ROS_NET_EVEN` staged at `.2.30`; probe verified by eye (forward + CCW + verify pulse forward; weak gyro +0.030 under +z — flagged, CCW confirmed by eye); lidar rear-facing |
-| 31 | odd  | yes | pinned 2026-11-06 (first capture — new conf created) | done | done | done | `drive_inverted=false, lidar_yaw=π` | **fully provisioned** — provisioned entirely over phone hotspot (`Brians iPhone` at 172.20.10.2; stamp's ODD switch dropped it, recovered via UART, autoconnect re-enabled); serials identified without unplugging — ttyUSB0 answered RPLIDAR GET_INFO (**opposite port order to 20/26/27/29**); `ROS_NET_ODD` staged at `.1.31`; probe verified by eye (forward + CCW + verify pulse forward; weak gyro +0.024 under +z — flagged, CCW confirmed by eye); lidar rear-facing |
+| 31 | odd  | yes | pinned 2026-11-06 (first capture — new conf created) | done | done | done | `drive_inverted=false, lidar_yaw=π` | **fully provisioned** — provisioned entirely over phone hotspot (`Brians iPhone` at 172.20.10.2; stamp's ODD switch dropped it, recovered via UART, autoconnect re-enabled); serials identified without unplugging — ttyUSB0 answered RPLIDAR GET_INFO (**opposite port order to 20/26/27/29**); `ROS_NET_ODD` staged at `.1.31`; probe verified by eye (forward + CCW + verify pulse forward; weak gyro +0.024 under +z — flagged, CCW confirmed by eye); lidar rear-facing; **⚠ DEGRADED 2026-11-24 — base not drivable, suspected short damage** (see Pending fleet actions) |
 | 32 | even | yes | pinned 2026-11-10 (first capture — new conf created) | done | done | done | `drive_inverted=false, lidar_yaw=π` | **fully provisioned** — provisioned entirely over phone hotspot (`Brians iPhone` at 172.20.10.2; stamp's EVEN switch dropped it, **self-healed via a pre-armed rejoin timer — no UART needed**); serials identified without unplugging — ttyUSB1 answered RPLIDAR GET_INFO (same port order as 20/26/27/29/30); `ROS_NET_EVEN` staged at `.2.32`, `ROS_NET_5` staged at `.2.32` prio 20 + DDS peer; unit rebooted mid-probe (probable power jostle when floored — watch the battery connector); probe verified by eye (forward + CCW + verify pulse forward; weak gyro +0.036 under +z — flagged, CCW confirmed by eye); lidar rear-facing |
 | 33 | odd  | yes | pinned 2026-11-12 (first capture — new conf created) | done | done | done | `drive_inverted=false, lidar_yaw=π` | **fully provisioned** — provisioned entirely over phone hotspot (`Brians iPhone` at 172.20.10.3; stamp's ODD switch dropped it, self-healed via pre-armed rejoin timer — no UART needed); serials identified without unplugging — ttyUSB0 answered RPLIDAR GET_INFO (**opposite port order to 20/26/27/29/30/32**, same as 31); `ROS_NET_ODD` staged at `.1.33`, `ROS_NET_5` staged at `.2.33` prio 20 + DDS peer; probe verified by eye (forward + CCW + verify pulse forward; healthy gyro +0.138 under +z); lidar rear-facing |
+| 34 | even | yes | pinned 2026-11-24 (first capture — new conf created) | done 2026-11-24 | done | done 2026-11-24 | `drive_inverted=false, lidar_yaw=π` | **fully provisioned except ROS_NET_5 staging (2026-11-24)** — provisioned over phone hotspot (`Brians iPhone` at 172.20.10.2; stamp's EVEN switch dropped it, self-healed via pre-armed 60s rejoin timer — no UART needed; still on the hotspot, `ROS_NET_EVEN` staged at `.2.34`, `ROS_NET_5` not staged); serials identified without unplugging — ttyUSB0 answered RPLIDAR GET_INFO (same port order as 31/33, **opposite to 20/26/27/29/30/32**); wlan0 MAC `f0:74:e4:82:00:bc`; base-config run over the hotspot (`-e ansible_host=172.20.10.2`; 70 ok / 0 failed) — power save off, https-time-sync bootstrapped (clock corrected from Sep 2026), qb3rt-up/down/status + sensor-watch installed; added to `ansible/inventory/hosts.ini` at `.2.34`; probe verified by eye (forward + CCW; verify pulse forward; weak gyro +0.045 under +z — flagged, CCW confirmed by eye); lidar rear-facing; **TODO:** `ROS_NET_5` staging + DDS peer (`wifi-ros-net-5.yml`) |
 | 42 | even | yes | pinned | done | done | done | `drive_inverted=false, lidar_yaw=π` | **fully provisioned** — golden sample / dev target (domain 42); serials captured + stamped same day; IMU-x flipped vs body-x (probe trusted lidar delta); lidar rear-facing |
 
 ## Pending fleet actions
@@ -52,6 +53,36 @@ need `base-config` + payload + probe to reach current standard.
   `enable_compressed` default true) on 2026-10-17. Deployed and verified on
   units 7 and 42 only; the other 15 provisioned units need a payload rerun
   (`deploy/update_project.sh --host ubuntu@192.168.2.<N>`) when next online.
+- **Unit 31 — Wave Rover USB link down after a short (2026-11-24)** — the robot
+  shorted earlier that day. Health check over the phone hotspot (`172.20.10.3`,
+  read-only; wlan0 MAC `f0:74:e4:82:03:3f` matches `units/31.conf`):
+  - **RB3 itself is OK:** boots, load ~0, 43–44 °C, root disk 13% used, no
+    filesystem/I/O errors, WiFi −16 to −28 dBm with 0% loss. journald reported an
+    unclean shutdown on boot (consistent with power loss; clock is unreliable so it
+    can't be tied to the short). WiFi power save is on (`iw dev wlan0 get power_save`).
+  - **Lidar OK at USB level:** CP2102N `f0a5c491…` (= `USB_RPLIDAR_SERIAL`) enumerates
+    as `ttyUSB0` / `/dev/rplidar`. Not functionally tested (no `GET_INFO`).
+  - **Wave Rover not on the USB bus:** `USB_WAVE_ROVER_SERIAL=a04841093e7fef11…`
+    absent, so `/dev/wave_rover` does not exist and the base cannot be driven.
+    Before the cable was moved, hub port `1-1-port2` logged `attempt power cycle` /
+    `unable to enumerate USB device` every ~5 min; after moving it, no device appears
+    on any port and those errors stopped.
+  - **The ESP32 driver board is alive:** its `UGV` AP is broadcasting (BSSID
+    `D0:EF:76:0C:5F:F1`, strong signal) and the board's OLED shows `ST: OFF` (meaning
+    not confirmed — probably WiFi station mode off, which is normal over serial). So
+    the fault looks confined to the USB-UART path (cable, connector, or the board's
+    CP2102N), not the whole driver board. Motors/encoders/IMU on the board untested.
+  - **Not verified:** whether the cable is data-capable, whether the board's USB
+    bridge works at all, and whether the stack/lidar/IMU run (`qb3rt-stack-exec` was
+    not started; no motion commands were sent).
+  - **Next:** plug the rover's USB cable into the workstation and look for
+    `10c4:ea60` with serial `a04841093e7fef11a9871e1cedd322a4`; try a known-data cable;
+    inspect the driver board's USB connector/CP2102N area and the battery connector.
+    If the bridge is dead, replace the board and update `USB_WAVE_ROVER_SERIAL` in
+    `units/31.conf` and the udev rule. Mark unit 31 as not drivable until then.
+  - Side findings on this unit: `/var/persist` fails to mount (no `persist`
+    label — unknown whether pre-existing), and `https-time-sync` fails on the
+    hotspot (clock reads Jul 28).
 
 ## Network layout (2026-10-17)
 

@@ -1,0 +1,1256 @@
+<h2 style="color:#0b5;">YOLOE to a map-frame point (Part&nbsp;3 guide)</h2>
+
+<p style="color:#555;margin-top:0;">Nov 12, 2026 &middot; @Brian Deegan</p>
+
+<p>Turn a YOLOE detection into an (x, y) point in the map frame and publish it once on <code>/mission/object_location</code>. The camera tells you which direction the object is in, the lidar points in that direction give you its position, and TF puts the result in the map.</p>
+
+<p>This is a guide, not a spec, and none of it is graded. Milestone&nbsp;3 is Friday 20&nbsp;November: a lidar-on-image overlay, and a listed object located and published in the practice arena.</p>
+
+<p>The arena has two rooms. The target is in Room&nbsp;2; Room&nbsp;1 contains a distractor that you must not report. The published floor plan gives the room boundaries, and you'll use Room&nbsp;2's to gate your estimates in step&nbsp;8.</p>
+
+<div style="border-left:4px solid #2b7ad1;background:#eef4fb;padding:10px 14px;border-radius:4px;margin:14px 0;">
+  <strong>What you'll learn.</strong> By the end you should be able to: check a published camera model against the image it claims to describe, and calibrate one yourself; measure a camera-to-lidar extrinsic and verify it visually; turn a pixel into a ray in another sensor's frame; associate a detection with the right lidar points; use TF at a past time to undo the robot's motion; and build an error budget from your own data.
+</div>
+
+<p><strong>Before you start.</strong> You should be comfortable with ROS&nbsp;2 topics, parameters and launch files, TF2 frames and <code>tf2_echo</code>, the pinhole camera model (focal length, principal point, the K matrix), and NumPy. The fleet's robots already ship the mission model, so you don't need a Qualcomm AI Hub account unless you choose the optional export in step&nbsp;1d &mdash; that step alone needs an account and a roughly 6&nbsp;GB Python environment on your laptop.</p>
+
+<p>Steps&nbsp;1 to&nbsp;4 each end with a <strong>Done when</strong> check. Don't move on until it passes: a problem caught at its own step is much cheaper than the same problem found in the error budget. Steps&nbsp;5 to&nbsp;8 have checks too, but you run them against the localiser from step&nbsp;9 (see the start of step&nbsp;5).</p>
+
+<p>The QB3rt repo already gives you the detector. <code>launch/yolo_npu.launch.py</code> runs YOLOE on the NPU (about 12&nbsp;Hz) and publishes <code>/yoloe/detections</code>. It does not give you a camera frame in TF, a camera-to-lidar extrinsic, or anything that turns a box into a point. That's what you build. Read <code>docs/yolo_npu.md</code> in the repo first.</p>
+
+<p><img src="https://raw.githubusercontent.com/briandeegan82/QB3rt_rb3/main/docs/figures/part3/part3_pipeline.png" alt="Dataflow: IMX577 → resize → YOLOE (NPU) → /yoloe/detections; /scan and /tf also feed the localiser, which publishes /mission/object_location" style="max-width:100%;height:auto;border:1px solid #d8dee4;border-radius:6px;padding:6px;background:#fff;"></p>
+
+<p>Setup notes for this guide:</p>
+<ul>
+  <li>The robots ship a mission model, <code>yoloe_mission_qa250.bin</code>, whose vocabulary covers the <strong>target &mdash; "traffic cone" &mdash; plus the other objects present: "car", "traffic light", "pedestrian", "cyclist", "dog", "cat"</strong>. Detecting the non-target objects too is useful: their detections are evidence the pipeline is healthy, and the localiser ignores them, since it reports only the target. Exporting your own model is optional (step&nbsp;1d).</li>
+  <li>The IMX577 (<code>camera_id</code> 0) is the wide-angle colour camera &mdash; the OV9282 is mono and can't feed this pipeline anyway. A <code>camera_info_imx577.yaml</code> ships on the robot, but treat its numbers as placeholders and calibrate the camera yourself (step&nbsp;2).</li>
+  <li>You measure the camera mount yourself, as the brief allows.</li>
+</ul>
+
+<h3 style="color:#0b5;border-bottom:1px solid #d8dee4;padding-bottom:6px;margin-top:32px;">What YOLOE is, and why the vocabulary isn't fixed</h3>
+
+<p>YOLOE is an <strong>open-vocabulary</strong> detector. Older YOLO versions (v8, v11) learn a fixed class list at training time &mdash; the last layer is a classifier over, say, the 80 COCO names, and changing that list means collecting data and retraining. YOLOE instead takes the class names as <strong>text prompts</strong>: a small text encoder embeds each name ("traffic cone", "waste bin"), and the detector scores image regions against those embeddings rather than against a frozen softmax head. The same weights can detect a new object class just by being asked for it &mdash; no retraining, no new dataset.</p>
+
+<p>Two practical consequences on this stack:</p>
+<ul>
+  <li><strong>Vocabulary is chosen at export, not at training.</strong> The Qualcomm pipeline bakes the prompt embeddings into the <code>.bin</code>: <code>yoloe_lab</code> was exported with <code>--prompt-text "door, hallway sign, trash bin, fire extinguisher, person"</code>. To change the vocabulary you <strong>re-export</strong> the model on AI Hub with a different prompt text &mdash; a few minutes, no retraining &mdash; you do <em>not</em> need to fine-tune weights. You cannot change the vocabulary by editing the label YAML; that file only maps output indices to display strings.</li>
+  <li><strong>The class name is the query.</strong> Detection behaviour depends on the actual words in the prompt, so wording matters: "waste bin" and "trash bin" may detect differently, and oddly-worded classes can underperform. When the brief names an object, the mission model should be prompted with exactly that phrasing &mdash; the fleet's <code>yoloe_mission_qa250.bin</code> is, and so should any export of your own (1d).</li>
+</ul>
+
+<p>There is also a prompt-free YOLOE variant that labels regions from a built-in vocabulary, but everything here uses explicit text-prompt exports.</p>
+
+<h3 style="color:#0b5;border-bottom:1px solid #d8dee4;padding-bottom:6px;margin-top:32px;">1. Get YOLOE running and prove the vocabulary</h3>
+
+<p>Nothing downstream works until the detector is healthy and calling things by the right names, so spend real time here before touching geometry. You first prove the pipeline with the fleet's known-good COCO model, then run the fleet's mission model the same way (1a&ndash;1c). Step&nbsp;1d is optional &mdash; exporting your own model on AI Hub &mdash; and 1e checks the message stamps.</p>
+
+<h4 style="color:#0b5;margin-top:22px;">1a. Preflight (on the robot)</h4>
+
+<p>Log in with an interactive <code>ssh ubuntu@&lt;unit&gt;</code> and work there. A login shell sets up ROS, the domain and CycloneDDS via <code>/etc/profile.d/qb3rt-ros-env.sh</code>; a one-shot <code>ssh &lt;unit&gt; '...'</code> doesn't, so wrap those in <code>bash -lc "..."</code>. Before launching anything, run this checklist:</p>
+
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">echo $ROS_DOMAIN_ID; cat /etc/qb3rt/domain_id        # should match
+ros2 topic list | grep -E '^/(scan|tf)$'              # robot stack is up
+ls -l /home/ubuntu/models/                            # yoloe_coco80_qa249.bin, yoloe_lab_qa249.bin, yoloe_mission_qa250.bin
+ls /opt/qairt-2.50/lib/libQnnHtp.so                   # QAIRT 2.50 runtime, needed for the mission model
+ros2 launch QB3rt yolo_npu.launch.py --show-args | grep -A1 qairt   # launch file has the qairt argument
+C=/opt/qb3rt/install/share/QB3rt/config
+cat $C/yoloe_mission.yaml $C/yoloe_mission_quant.yaml
+qb3rt-status                                  # full_stack running, no yolo_npu add-on yet, no orphans</pre>
+
+<p>If <code>/scan</code> and <code>/tf</code> don't show up, start the robot's base stack with <code>qb3rt-up full_stack</code>, then rerun the checklist. If the mission bin, <code>/opt/qairt-2.50</code>, the <code>qairt</code> argument or the <code>yoloe_mission*.yaml</code> files are missing, the robot hasn't had the QAIRT 2.50 update. You can install it yourself: see <a href="#appendix-upgrade-a-unit-to-qairt-250-yourself">Appendix: Upgrade a unit to QAIRT 2.50 yourself</a> at the end of this guide. <code>$C</code> only lasts for that shell, so set it again in any new terminal.</p>
+
+<ul>
+  <li><strong>Architecture check.</strong> The fleet's DSP is V68. A model exported for V73 fails to load with <code>Request feature arch with value 73 unsupported</code> &mdash; if you get an <code>Inference graph init fail</code> right at startup, that's the first suspect. A 2.50 model on a unit without <code>/opt/qairt-2.50</code> (or launched with <code>qairt:=system</code>) fails with <code>Using newer context binary on old SDK</code> followed by <code>Inference graph init fail</code>; check the QAIRT backend line in <code>journalctl -u qb3rt-addon@yolo_npu</code>. If the mission model won't load, fall back to <code>yoloe_coco80_qa249.bin</code> (known-good V68 build) to prove the pipeline while the model is rebuilt.</li>
+  <li><strong>The label file must list classes in the same order the model was exported with</strong>, because the localiser's <code>target</code> parameter (step&nbsp;9) is compared against the published names. Any detection index missing from the file is published as a bare number string, so a misaligned label file fails <em>silently</em>.</li>
+</ul>
+
+<h4 style="color:#0b5;margin-top:22px;">1b. Launch</h4>
+
+<p>Run the launch twice over 1b/1c: first the fleet's COCO model, then the fleet's mission model. <code>$C</code> is the config directory defined in 1a. YOLOE runs as a service beside <code>full_stack</code> &mdash; <code>qb3rt-up --addon</code> starts it as the <code>qb3rt-addon@yolo_npu</code> unit without stopping the base stack. Its log is <code>journalctl -u qb3rt-addon@yolo_npu -f</code>, which is where the QAIRT backend line and the <code>Hz in</code> rates appear. Stop it with <code>qb3rt-down --addon yolo_npu</code>; rerunning <code>qb3rt-up --addon ...</code> restarts it, which is how you switch models or turn the overlay on for steps&nbsp;2 and&nbsp;4. If the add-on dies, it drops out of <code>qb3rt-status</code> instead of looking alive but doing nothing. Note that a main <code>qb3rt-up</code> or a plain <code>qb3rt-down</code> also stops the add-on, so restart it afterwards.</p>
+
+<p>COCO first:</p>
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">qb3rt-up --addon yolo_npu \
+  model:=/home/ubuntu/models/yoloe_coco80_qa249.bin \
+  label_file:=$C/yoloe_coco80.yaml \
+  quant_params_file:=$C/yoloe_coco80_quant.yaml \
+  enable_overlay:=false</pre>
+
+<p>Then the mission model (a QAIRT 2.50 build &mdash; <code>qairt:=auto</code> picks <code>/opt/qairt-2.50</code> automatically):</p>
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">qb3rt-up --addon yolo_npu \
+  model:=/home/ubuntu/models/yoloe_mission_qa250.bin \
+  label_file:=$C/yoloe_mission.yaml \
+  quant_params_file:=$C/yoloe_mission_quant.yaml \
+  enable_overlay:=false</pre>
+
+<div style="border-left:4px solid #c0392b;background:#fdecea;padding:10px 14px;border-radius:4px;margin:14px 0;">
+  <strong>Two warnings from the field:</strong>
+  <ul style="margin:6px 0 0 0;">
+    <li><strong><code>enable_overlay:=true</code> can take the whole pipeline down.</strong> The overlay component throws <code>Invalid bounding box(TLBR)</code> on any detection box poking outside the 640 frame, and because the camera, preprocess and inference share one process container, the abort kills all of them. Leave it <code>false</code> except when you need the annotated image &mdash; the resize check in step&nbsp;2 and the extrinsic check in step&nbsp;4 &mdash; and expect to restart it when it crashes.</li>
+    <li><strong>After a crash, the NPU graph stays wedged for up to ~90&nbsp;s.</strong> A restart too soon fails with <code>Failed to find graph</code> / <code>Inference graph init fail</code> &mdash; <code>qb3rt-up --addon ...</code> already waits out the settle period, so just rerun it. Rebooting the DSP daemon (<code>sudo systemctl restart cdsprpcd</code>) alone doesn't clear it.</li>
+  </ul>
+</div>
+
+<p>Check it's alive. The postprocess node publishes nothing when no detection passes the score threshold &mdash; not even an empty message &mdash; so silence with an empty view is normal. For the same reason, <code>ros2 topic hz</code> here measures the <em>detection</em> rate, not the ~12&nbsp;Hz inference rate (the postprocess node logs the inference rate every 5&nbsp;s as <code>Hz in</code>); frames with no detections don't count:</p>
+
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">ros2 topic hz /yoloe/detections        # with a target object in view
+ros2 topic echo /yoloe/detections --once</pre>
+
+<h4 style="color:#0b5;margin-top:22px;">1c. Prove the vocabulary</h4>
+
+<p>Do this twice, before any localisation work: first with the COCO model, to prove detections flow end to end and to practise the check, then with the fleet's mission model. On the COCO pass, expect "traffic cone" never to appear and the others to come out under COCO's names ("person", "bicycle"); that gap is why the fleet ships a mission model.</p>
+
+<ol>
+  <li>Put each listed object in view one at a time and <code>ros2 topic echo /yoloe/detections --once</code>. Record the <code>class_id</code> string <strong>exactly</strong> as published, with its typical score.</li>
+  <li>Check every name against the brief's list. Mismatches (a missing class, a renamed class, a bare number instead of a name) are mission-killers that are cheap to catch now &mdash; the <code>target</code> match in step&nbsp;8 ignores case and extra spaces but nothing else, so "cone" will quietly never match "traffic cone".</li>
+  <li>Note the score spread per object. Your <code>min_score</code> and the confirmation threshold in step&nbsp;8 should sit above the noise floor you actually observe, not the 0.25 default. Expect a wide spread even for a still object: a stationary traffic cone on qb3rt-42 scored between 0.26 and 0.60 (mean 0.48), so the 0.4 in step&nbsp;8 would have thrown away a good share of its frames.</li>
+</ol>
+
+<h4 style="color:#0b5;margin-top:22px;">1d. Optional: export your own model on AI Hub</h4>
+
+<p>Do this step if you want to change or reword the vocabulary &mdash; "waste bin" instead of "trash bin", say &mdash; or simply to learn the export. It isn't needed for Milestone&nbsp;3: the fleet's mission model was made exactly this way, with the prompt <code>"traffic cone, car, traffic light, pedestrian, cyclist, dog, cat"</code>. The export runs on Qualcomm AI Hub, a cloud service that compiles models for Qualcomm chips, driven from your laptop. You haven't used it before, so set it up first. Allow time and disk space: the Python environment is about 6&nbsp;GB, and the export itself downloads about 700&nbsp;MB more and takes roughly half an hour. Do the setup before the lab session.</p>
+
+<p><strong>Set up AI Hub (once):</strong> (laptop)</p>
+<ol>
+  <li><strong>Create an account.</strong> Sign up at <a href="https://aihub.qualcomm.com">aihub.qualcomm.com</a> with a Qualcomm ID (free).</li>
+  <li><strong>Copy your API token.</strong> In AI Hub, open the settings page; the token is on the account tab. Treat it like a password: don't commit it or paste it into your report.</li>
+  <li><strong>Make a Python environment on your laptop.</strong> It needs Python 3.10 to 3.13. These are the versions the fleet's own export was tested with (Python 3.12):
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">python3 -m venv ~/aihub-venv
+source ~/aihub-venv/bin/activate
+pip install qai-hub-models==0.64.0
+pip install ultralytics==8.4.45 object-detection-metrics==0.4.post1 shapely==2.2.0 torchmetrics==1.9.0</pre>
+    <code>qai-hub-models</code> brings in the <code>qai-hub</code> client and PyTorch. There is no <code>yoloe-seg</code> extra to install, despite what you may read elsewhere, and <code>clip</code> installs itself the first time you export.
+  </li>
+  <li><strong>Store the token</strong> in the client's config (<code>~/.qai_hub/client.ini</code>):
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">qai-hub configure --api_token &lt;your token&gt;</pre>
+  </li>
+  <li><strong>Check it works.</strong> The RB3 Gen&nbsp;2 should be in the list of cloud devices:
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">qai-hub list-devices | grep "RB3 Gen 2"</pre>
+    You should see <code>Dragonwing RB3 Gen 2 Vision Kit</code> with chipset <code>qualcomm-qcs6490</code>. An authentication error here means the token is wrong or not stored.
+  </li>
+</ol>
+
+<p><strong>Then export.</strong> (laptop) Activate the environment (<code>source ~/aihub-venv/bin/activate</code>) and work from a scratch directory: the export downloads its weights into the current directory whatever <code>--output-dir</code> says.</p>
+<ol>
+  <li><strong>Choose the prompt text.</strong> One comma-separated list, in the order you want indices assigned &mdash; index 0 is the first name. For this scene, include everything you might want reported or sanity-checked, e.g. <code>"traffic cone, car, traffic light, pedestrian, cyclist, dog, cat"</code> (see "The class name is the query" above). If a class underperforms, try other wordings with the local demo, <code>qai-hub-models demo yoloe_seg --prompt-text "..."</code>.</li>
+  <li><strong>Export on AI Hub</strong> with the <code>qai-hub-models</code> <code>yoloe_seg</code> export, passing your list via <code>--prompt-text</code>. This is a compile job (weights unchanged, prompt embeddings re-computed), not a training run. Use the <code>qai-hub-models export</code> entry point; current releases no longer support <code>python -m qai_hub_models.models.yoloe_seg.export</code>:
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;"># in an env with qai-hub-models and a configured AI Hub API token
+qai-hub-models export yoloe_seg \
+    --prompt-text "traffic cone, car, traffic light, pedestrian, cyclist, dog, cat" \
+    --chipset qualcomm-qcs6490 \
+    --target-runtime qnn_context_binary \
+    --precision w8a8 \
+    --output-dir &lt;dir&gt;</pre>
+    For a quantized precision the export adds <code>--quantize_io</code> and <code>--force_channel_last_output</code> itself, which is what the preprocess node (raw uint8 input) and the postprocess node (channel-last mask protos) expect.<br><br>
+    The result is a <strong>Hexagon V68 context binary</strong> built with <strong>QAIRT 2.50</strong>, the AI Hub default &mdash; check the <code>qairt:</code> line at the end of the output, or <code>tool_versions.qairt</code> in <code>metadata.json</code>. The fleet's packaged runtime is 2.49 and refuses 2.50 binaries, so the robots carry QAIRT 2.50 side-by-side in <code>/opt/qairt-2.50</code>, and <code>yolo_npu.launch.py</code> uses it automatically (<code>qairt:=auto</code>, logged at startup as the QAIRT backend). AI Hub no longer offers 2.49, so you can't build a model for the packaged runtime. The <code>.bin</code> lands at <code>&lt;dir&gt;/yoloe_seg-qnn_context_binary-w8a8-qualcomm_qcs6490/yoloe_seg.bin</code>; rename it <code>yoloe_mission_qa250.bin</code>.
+  </li>
+  <li><strong>Collect three artifacts and keep them consistent:</strong>
+    <ul>
+      <li>the <code>.bin</code> context binary;</li>
+      <li>a <strong>label YAML</strong> mapping index &rarr; name <strong>in exactly the prompt order</strong> (copy <code>config/yoloe_lab.yaml</code> as a template and rewrite the list);</li>
+      <li>the <strong>quant YAML</strong> matching the binary. Take the output scales and offsets from <code>metadata.json</code> in the same folder (<code>quantization_parameters</code>; the YAML offset is the negated <code>zero_point</code>), or generate it from the <code>.bin</code> on-unit with <code>qnn-context-binary-utility</code> as in <code>docs/yolo_npu.md</code>. Do not reuse a quant YAML from a different export.</li>
+    </ul>
+  </li>
+  <li><strong>Deploy all three together</strong> (laptop &rarr; robot):
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">scp yoloe_mission_qa250.bin ubuntu@&lt;unit&gt;:/home/ubuntu/models/</pre>
+    Keep your own label and quant YAMLs in a directory in your home on the robot (e.g. <code>~/yoloe/</code>) and pass their full paths to the 1b launch command.
+  </li>
+  <li><strong>Launch with the new files</strong> (robot, as in 1b) and run the 1c checklist again, against every class in your prompt order. If a class reports a bare number, its index is missing from the label YAML; if names are scrambled, the YAML order doesn't match the prompt order &mdash; the prompt order baked into the <code>.bin</code> is authoritative, so fix the YAML to match it.</li>
+</ol>
+
+<h4 style="color:#0b5;margin-top:22px;">1e. Message format and stamps</h4>
+
+<p>What's in each message (<code>qrb_ros_vision_msgs/Detection2DWithMaskArray</code>):</p>
+<table style="border-collapse:collapse;width:100%;font-size:14px;margin:12px 0;">
+  <thead>
+    <tr style="background:#f0f0f0;">
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Field</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Meaning</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>header.stamp</code></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Copied from the inference tensors. Check it equals the camera frame's stamp (below)</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>array[i].detection.results[0].hypothesis.class_id</code></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Class name as a string</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>array[i].detection.results[0].hypothesis.score</code></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">0 to 1. The launch default threshold is 0.25</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>array[i].detection.bbox.center.position.x/y</code>, <code>size_x/y</code></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">The box in the <strong>640 &times; 640 model frame</strong>, not in camera pixels</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>array[i].instance_mask</code></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Mono8 mask cropped to the box at 160 &times; 160 prototype resolution</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>Check the stamps now, because the timing step depends on them. As a first look, compare the detection stamp with the camera's and with the scan's, and with the robot's clock:</p>
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">ros2 topic echo /yoloe/detections --field header.stamp --once
+ros2 topic echo /cam0_stream1 --field header.stamp --once
+ros2 topic echo /scan --field header.stamp --once
+date +%s</pre>
+
+<p>If the image stamps are seconds away from the scan stamps, they come from a different clock and every TF lookup at the image time will fail. Note it and fix it before going further.</p>
+
+<p>Those commands each catch one message at a different moment, so they show the clocks agree roughly but can't show that a detection carries its camera frame's stamp. For that, pair each detection with the nearest camera frame and scan. Save this as <code>stamp_check.py</code> and run it on the robot while YOLOE is running:</p>
+
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">'''Pair each detection with the nearest camera frame and scan, and print the stamp gaps.'''
+import collections
+
+import rclpy
+from qrb_ros_vision_msgs.msg import Detection2DWithMaskArray
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import Image, LaserScan
+
+
+def secs(stamp):
+    return stamp.sec + stamp.nanosec * 1e-9
+
+
+class StampCheck(Node):
+    def __init__(self):
+        super().__init__('stamp_check')
+        self.cam = collections.deque(maxlen=200)
+        self.scan = collections.deque(maxlen=50)
+        self.n = 0
+        self.create_subscription(Image, '/cam0_stream1',
+                                 lambda m: self.cam.append(secs(m.header.stamp)),
+                                 qos_profile_sensor_data)
+        self.create_subscription(LaserScan, '/scan',
+                                 lambda m: self.scan.append(secs(m.header.stamp)),
+                                 qos_profile_sensor_data)
+        self.create_subscription(Detection2DWithMaskArray, '/yoloe/detections',
+                                 self.on_detections, 10)
+
+    def on_detections(self, msg):
+        if not self.cam or not self.scan:
+            return
+        d = secs(msg.header.stamp)
+        now = self.get_clock().now().nanoseconds * 1e-9
+        c = min(self.cam, key=lambda x: abs(x - d))
+        s = min(self.scan, key=lambda x: abs(x - d))
+        print(f'det-cam {1e3 * (d - c):+8.2f} ms   det-scan {1e3 * (d - s):+8.2f} ms   '
+              f'now-det {1e3 * (now - d):7.1f} ms', flush=True)
+        self.n += 1
+        if self.n &gt;= 20:
+            raise SystemExit
+
+
+def main():
+    rclpy.init()
+    node = StampCheck()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()</pre>
+
+<p>The first few lines can be off while the camera buffer fills. After that, <code>det-cam</code> should be exactly 0 (the detection carries its frame's stamp) and <code>det-scan</code> within &plusmn;50&nbsp;ms (scans arrive at about 10&nbsp;Hz). <code>now-det</code> is how long the detection took to reach you: on qb3rt-42 it was about 0.7 to 0.85&nbsp;s. You'll need that number in step&nbsp;7.</p>
+
+<p>Don't use <code>date +%s</code> as a reference for wall time. The units have no internet time sync, and their clocks can be months out and can jump across a reboot (qb3rt-42 read July after a November reboot; see <code>docs/fleet_status.md</code>). What matters is that the camera, detection and scan stamps agree with each other and, if you also run nodes on the laptop, that the two machines' clocks agree.</p>
+
+<div style="border-left:4px solid #2b7;background:#eefaf1;padding:10px 14px;border-radius:4px;margin:14px 0;">
+  <strong>Done when:</strong> the mission model loads, every scene object is detected under exactly the brief's name, <code>stamp_check.py</code> shows <code>det-cam</code> at 0 and <code>det-scan</code> within a fraction of a second, and you've noted your detection delay (<code>now-det</code>).
+</div>
+
+<h3 style="color:#0b5;border-bottom:1px solid #d8dee4;padding-bottom:6px;margin-top:32px;">2. Camera model: intrinsics and the resize</h3>
+
+<p>The boxes are in a 640 &times; 640 frame that was made from a 1920 &times; 1080 image, so you need to undo the resize before the intrinsics mean anything. Mixing 640-frame pixels with 1920-frame intrinsics is the most common bug in this part.</p>
+
+<p>The camera node reads a CameraInfo YAML and republishes it on <code>/cam0_stream1_camera_info</code>. Look at both the live topic and the file behind it:</p>
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">ros2 topic echo /cam0_stream1_camera_info --once
+cat $(ros2 pkg prefix qrb_ros_camera)/share/qrb_ros_camera/config/camera_info_imx577.yaml</pre>
+
+<p>Read <code>width</code>, <code>height</code>, <code>fx, fy, cx, cy</code>, <code>distortion_model</code> and the distortion coefficients from both, and ask whether they describe the image you actually receive. Two checks expose most problems:</p>
+<ul>
+  <li><strong>Is the principal point near the image centre?</strong> For a 1920 &times; 1080 stream, <code>cx, cy</code> should be near (960, 540). Values near the centre of some larger image mean the file describes the full sensor (the IMX577 is 4056 &times; 3040), not this stream.</li>
+  <li><strong>Does the focal length agree with the field of view?</strong> A pinhole camera with image width <em>W</em> and horizontal field of view HFOV has:
+    <div style="background:#f6f8fa;border:1px solid #d8dee4;padding:10px 14px;border-radius:6px;margin:8px 0;font-family:Consolas,Menlo,monospace;">
+      f<sub>x</sub> = (W / 2) / tan(HFOV / 2)
+    </div>
+  </li>
+</ul>
+
+<p>Measure HFOV roughly yourself: stand two objects at the left and right edges of the image, measure their positions with a tape, and compute the angle. With lens distortion the formula is only approximate, but it easily catches a factor-of-two error. The sensor is 4:3 and the stream is 16:9, so the stream is at least cropped vertically, and probably also scaled. Scaling shrinks <code>fx</code> by the scale factor; cropping leaves <code>fx</code> alone and only moves <code>cx, cy</code>. Work out the scale and crop your stream uses: that tells you whether a published <code>fx</code> can possibly be right.</p>
+
+<p>A file or topic can fail one check and pass the other &mdash; for example, a principal point recentred to (960, 540) with an <code>fx</code> left at its full-sensor value &mdash; so do both. Whatever you find, don't use the shipped numbers: you will replace them with your own calibration, kept in your own YAML rather than the install.</p>
+
+<p><strong>Calibrate</strong> with a checkerboard or ChArUco board at the 1920 &times; 1080 stream size, filling the whole image &mdash; corners and edges included, at several distances and tilts. Use <code>cv2.calibrateCamera</code> or Kalibr (as for the OV9282's <code>camera_info_ov9282.yaml</code>). Then decide the lens model from the data rather than from the label "wide-angle": fit both a <code>plumb_bob</code> model (<code>cv2.calibrateCamera</code>) and an <code>equidistant</code> fisheye model (<code>cv2.fisheye.calibrate</code>) to the same images, and compare their RMS reprojection errors and residuals at the image edges. A good calibration is well under 1&nbsp;px RMS. Pick the model that fits better, and say why in the report. The image processor may already correct part of the distortion, which is one reason the answer isn't obvious in advance.</p>
+
+<p>Sanity-check the result against your HFOV estimate and your expected <code>cx, cy</code>. If <code>fx</code> disagrees with the FOV by more than a few percent, recheck the board's square size and the image size you calibrated at.</p>
+
+<p>Then find out how the preprocess node resized. The repo sets the target to 640 &times; 640 but the resize lives inside the <code>qrb_ros_cv_tensor_common_process</code> component, whose source isn't in this repo, so check it on the image rather than guessing. Restart the add-on with <code>enable_overlay:=true</code> (<code>qb3rt-up --addon yolo_npu ... enable_overlay:=true</code>, 1b) and first check what the overlay is drawn on: <code>ros2 topic echo /yoloe/overlay --field width --once</code> (and <code>--field height</code>). The launch file doesn't remap the overlay node's image input, so also run <code>ros2 node info /yoloe_overlay_node</code> to see which image it subscribes to. The rest of this check, and <code>project_scan.py</code> in step&nbsp;4, assume a 640 &times; 640 overlay; if yours is 1920 &times; 1080, it can't show stretch or letterbox, and <code>project_scan.py</code> must skip <code>cam_to_model</code>. Then view <code>/yoloe/overlay</code> in RViz (note: <code>/cam0_stream1</code> is raw <code>NV12</code>, which RViz's <code>Image</code> display cannot render directly). If round things look oval, it's stretched; if there are black bars at the top and bottom, it's letterboxed. A decisive test: put a square object (a sticky note works) in front of the camera and measure its pixel width and height on the overlay &mdash; stretch makes it about 1.8 times taller than wide (the width is squeezed by 3, the height only by 1.69), letterbox keeps it square. The two mappings back to camera pixels are:</p>
+
+<div style="background:#f6f8fa;border:1px solid #d8dee4;padding:10px 14px;border-radius:6px;margin:8px 0;font-family:Consolas,Menlo,monospace;">
+  <strong>stretch:</strong> u<sub>c</sub> = 3u,&nbsp;&nbsp;v<sub>c</sub> = 1.6875 v<br>
+  <strong>letterbox:</strong> u<sub>c</sub> = 3u,&nbsp;&nbsp;v<sub>c</sub> = 3(v &minus; 140)
+</div>
+
+<p>where (<em>u</em>, <em>v</em>) is a point in the 640-frame and (<em>u<sub>c</sub></em>, <em>v<sub>c</sub></em>) is the same point in the 1920 &times; 1080 image. The 140 is the padding at the top: (640 &minus; 1080/3) / 2.</p>
+
+<p>Then undistort. With distortion, the normalised ray is <em>not</em> <code>(u - cx)/fx</code>: feed the box edge pixels through the undistortion function that matches your model &mdash; <code>cv2.fisheye.undistortPoints</code> (k1..k4) for equidistant, <code>cv2.undistortPoints</code> (k1, k2, p1, p2, k3) for plumb_bob &mdash; with your calibrated K and no P, to get unit-plane coordinates, then form the ray. The scripts in steps&nbsp;4 and&nbsp;9 read a <code>distortion_model</code> parameter &mdash; <code>equidistant</code> or <code>plumb_bob</code> &mdash; so set it to your choice and give the matching number of coefficients (4 for equidistant, 5 for plumb_bob) in <code>distortion</code>. Distortion is smallest at the centre and largest at the edges, so compare your bearing with and without undistortion for an object at the centre and at the edge of the image, and put both numbers in the report.</p>
+
+<div style="border-left:4px solid #2b7;background:#eefaf1;padding:10px 14px;border-radius:4px;margin:14px 0;">
+  <strong>Done when:</strong> your K and distortion coefficients are in your own YAML, the RMS reprojection error is well under 1&nbsp;px, <code>fx</code> agrees with your HFOV estimate, <code>cx, cy</code> are near the image centre, and you know whether the 640 frame is stretched or letterboxed.
+</div>
+
+<h3 style="color:#0b5;border-bottom:1px solid #d8dee4;padding-bottom:6px;margin-top:32px;">3. Measure the camera-to-lidar extrinsic</h3>
+
+<p>The repo's TF tree has frames for the OV9282 (<code>tracking_camera_frame</code>) and the OAK-D, but not for the IMX577 that YOLOE uses. The lab calibration (<code>T_cam_imu</code>) is for the OV9282, which can't feed YOLOE, so you can't chain from it here. Measure the IMX577 mount directly, which the brief allows, and verify it visually in step&nbsp;4.</p>
+
+<ol>
+  <li><strong>Translation.</strong> With a ruler, measure from the <code>base_link</code> origin to the middle of the lens: x forward, y left, z up. Remember <code>base_link</code> sits 0.085&nbsp;m above the floor and the lidar is 0.170&nbsp;m above <code>base_link</code> on the centreline.</li>
+  <li><strong>Tilt.</strong> Put a phone inclinometer along the camera body for pitch, and check the roll by eye against a level line in the image. In ROS a negative pitch tilts the camera up (the repo's tracking camera uses &minus;0.6163&nbsp;rad).</li>
+  <li><strong>Yaw.</strong> Put a thin vertical object on the robot's centreline about 1.5&nbsp;m ahead. It is at zero bearing in <code>base_link</code> (in the raw scan that's &plusmn;&pi; if your <code>lidar_yaw</code> is &pi; &mdash; see item&nbsp;5), so the image column it lands in tells you the camera's yaw error.</li>
+  <li><strong>Publish it as two static transforms</strong>: one from <code>base_link</code> to a mount frame (x forward), one from the mount frame to the optical frame (z forward, x right, y down). The second one is the standard ROS optical rotation. Start them after <code>qb3rt-up full_stack</code>: a main <code>qb3rt-up</code> (or <code>qb3rt-down --force</code>) reaps hand-started ROS processes like <code>static_transform_publisher</code>, while <code>qb3rt-up --addon</code> does not. These numbers are placeholders:
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">ros2 run tf2_ros static_transform_publisher --x 0.07 --y 0.0 --z 0.12 \
+  --roll 0 --pitch 0 --yaw 0 --frame-id base_link --child-frame-id imx577_frame
+ros2 run tf2_ros static_transform_publisher --roll -1.5707963 --pitch 0 --yaw -1.5707963 \
+  --frame-id imx577_frame --child-frame-id imx577_optical_frame</pre>
+    In the end these belong in your launch file with the numbers in YAML, not on the command line.
+  </li>
+  <li><strong>Let TF compose the rest.</strong> Ask TF for the transform between the lidar and the camera instead of working it out by hand. The lidar frame is rotated by <code>lidar_yaw</code>, which TF already includes &mdash; but check its value on your unit in <code>/etc/qb3rt/unit_conventions.yaml</code> rather than assuming. It is &pi; on about half the fleet and 0 on the rest, and the guide's wrap-angle warnings below assume &pi;:
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">ros2 run tf2_ros tf2_echo laser_frame imx577_optical_frame</pre>
+  </li>
+</ol>
+
+<p>Your measured numbers are only a starting point. Step&nbsp;4 shows you how to refine them: yaw moves lidar points sideways in the image, pitch moves them up and down. Report the final values, how you got them and how big the remaining error looks.</p>
+
+<div style="border-left:4px solid #2b7;background:#eefaf1;padding:10px 14px;border-radius:4px;margin:14px 0;">
+  <strong>Done when:</strong> <code>ros2 run tf2_ros tf2_echo base_link imx577_optical_frame</code> returns your measured translation and a rotation whose z axis (the optical axis) points forward along <code>base_link</code> +x, tilted by your measured pitch. That only proves the publishers are running and the optical rotation is right; it can't catch a bad measurement. The real test is step&nbsp;4.
+</div>
+
+<h3 style="color:#0b5;border-bottom:1px solid #d8dee4;padding-bottom:6px;margin-top:32px;">4. Check the extrinsic visually</h3>
+
+<p>Do this before you trust anything downstream. This script draws the lidar scan as green dots on top of <code>/yoloe/overlay</code> and publishes the result on <code>/localiser/projection</code>, which you can view as an Image display in RViz. It draws on the overlay (the 640-frame image) so you don't have to decode the camera's NV12 stream, and it applies the inverse of the step&nbsp;2 resize, so it also tests whether you picked stretch or letterbox correctly. Both scripts in this guide share the camera and transform maths, so it lives in one module. Save it as <code>camera_geometry.py</code> next to them:</p>
+
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">'''Camera and transform helpers shared by project_scan.py and object_localiser.py.'''
+import cv2
+import numpy as np
+
+
+def to_matrix(tf):
+    '''geometry_msgs/TransformStamped -&gt; 4x4 matrix.'''
+    q, t = tf.transform.rotation, tf.transform.translation
+    x, y, z, w = q.x, q.y, q.z, q.w
+    R = np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+        [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+        [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+    M = np.eye(4)
+    M[:3, :3] = R
+    M[:3, 3] = [t.x, t.y, t.z]
+    return M
+
+
+class CameraModel:
+    '''Intrinsics, distortion and the 640-frame &lt;-&gt; camera-pixel resize.'''
+    def __init__(self, intrinsics, distortion, model='equidistant', letterbox=False,
+                 cam_size=(1920, 1080), model_size=(640, 640)):
+        fx, fy, cx, cy = intrinsics
+        if fx &lt;= 0 or fy &lt;= 0:
+            raise ValueError('intrinsics are not set: fill in fx, fy, cx, cy '
+                             'from your step 2 calibration')
+        if model not in ('equidistant', 'plumb_bob'):
+            raise ValueError('distortion_model must be equidistant or plumb_bob, '
+                             f'not {model!r}')
+        need = 4 if model == 'equidistant' else 5
+        if len(distortion) != need:
+            raise ValueError(f'{model} needs {need} distortion coefficients '
+                             f'({"k1..k4" if need == 4 else "k1, k2, p1, p2, k3"}), '
+                             f'got {len(distortion)}')
+        self.K = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=float)
+        self.D = np.asarray(distortion, dtype=float)
+        self.model = model
+        self.letterbox = letterbox
+        self.cw, self.ch = cam_size
+        self.mw, self.mh = model_size
+
+    def model_to_cam(self, u, v):
+        '''640-frame pixel -&gt; 1920x1080 camera pixel (undo the resize).'''
+        u, v = np.asarray(u, dtype=float), np.asarray(v, dtype=float)
+        s = self.cw / self.mw
+        if self.letterbox:
+            pad = (self.mh - self.ch / s) / 2.0
+            return u * s, (v - pad) * s
+        return u * s, v * (self.ch / self.mh)
+
+    def cam_to_model(self, uc, vc):
+        '''1920x1080 camera pixel -&gt; 640-frame pixel (the inverse mapping).'''
+        uc, vc = np.asarray(uc, dtype=float), np.asarray(vc, dtype=float)
+        s = self.cw / self.mw
+        if self.letterbox:
+            pad = (self.mh - self.ch / s) / 2.0
+            return uc / s, vc / s + pad
+        return uc / s, vc * (self.mh / self.ch)
+
+    def undistort(self, uc, vc):
+        '''Camera pixels -&gt; (N, 2) unit-plane points.'''
+        pts = np.stack([np.atleast_1d(np.asarray(uc, dtype=float)),
+                        np.atleast_1d(np.asarray(vc, dtype=float))], axis=1)[:, None, :]
+        if self.model == 'equidistant':
+            out = cv2.fisheye.undistortPoints(pts, self.K, self.D)
+        else:
+            out = cv2.undistortPoints(pts, self.K, self.D)
+        return out[:, 0, :]
+
+    def project(self, pc):
+        '''3xN points in the optical frame -&gt; camera pixels (uc, vc).'''
+        zero = np.zeros(3)
+        if self.model == 'equidistant':
+            uv, _ = cv2.fisheye.projectPoints(pc.T[:, None, :], zero, zero,
+                                              self.K, self.D)
+        else:
+            uv, _ = cv2.projectPoints(pc.T[:, None, :], zero, zero,
+                                      self.K, self.D)
+        return uv[:, 0, 0], uv[:, 0, 1]</pre>
+
+<p>Then the projection node, <code>project_scan.py</code>:</p>
+
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">#!/usr/bin/env python3
+'''Draw the lidar scan on /yoloe/overlay so you can check the camera-lidar extrinsic.
+
+Keep the robot still while you check. Result is on /localiser/projection.
+'''
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.time import Time
+from sensor_msgs.msg import Image, LaserScan
+from tf2_ros import Buffer, TransformException, TransformListener
+
+from camera_geometry import CameraModel, to_matrix
+
+
+class ProjectScan(Node):
+    def __init__(self):
+        super().__init__('project_scan')
+        p = self.declare_parameter
+        p('camera_frame', 'imx577_optical_frame')
+        p('laser_frame', 'laser_frame')
+        p('intrinsics', [0.0, 0.0, 0.0, 0.0])    # fx, fy, cx, cy at 1920x1080
+        p('distortion_model', 'equidistant')     # or plumb_bob, from step 2
+        p('distortion', [0.0, 0.0, 0.0, 0.0])    # 4 (equidistant) or 5 (plumb_bob) values
+        p('letterbox', False)
+        g = lambda n: self.get_parameter(n).value
+        self.g = g
+        try:
+            self.cam = CameraModel(g('intrinsics'), g('distortion'),
+                                   g('distortion_model'), g('letterbox'))
+        except ValueError as e:
+            self.get_logger().fatal(str(e))
+            raise SystemExit(1)
+        self.tf = Buffer()
+        TransformListener(self.tf, self, spin_thread=True)
+        self.scan = None
+        self.create_subscription(LaserScan, '/scan', self.on_scan, qos_profile_sensor_data)
+        self.create_subscription(Image, '/yoloe/overlay', self.on_image, 1)
+        self.pub = self.create_publisher(Image, '/localiser/projection', 1)
+
+    def on_scan(self, msg):
+        self.scan = msg
+
+    def on_image(self, img):
+        if self.scan is None:
+            return
+        s = self.scan
+        r = np.asarray(s.ranges, dtype=float)
+        a = s.angle_min + np.arange(r.size) * s.angle_increment
+        ok = np.isfinite(r) &amp; (r &gt; s.range_min) &amp; (r &lt; s.range_max)
+        pts = np.vstack([r[ok] * np.cos(a[ok]), r[ok] * np.sin(a[ok]),
+                         np.zeros(ok.sum())])
+        try:
+            t = self.tf.lookup_transform(self.g('camera_frame'), self.g('laser_frame'), Time())
+        except TransformException as e:
+            self.get_logger().warn(f'TF: {e}', throttle_duration_sec=2.0)
+            return
+        M = to_matrix(t)
+        pc = M[:3, :3] @ pts + M[:3, 3:4]
+        pc = pc[:, pc[2] &gt; 0.1]                      # in front of the camera
+        uc, vc = self.cam.project(pc)
+        u, v = self.cam.cam_to_model(uc, vc)
+        if img.encoding not in ('rgb8', 'bgr8'):
+            self.get_logger().error(f'unsupported overlay encoding {img.encoding!r}',
+                                    throttle_duration_sec=5.0)
+            return
+        arr = np.frombuffer(bytes(img.data), np.uint8).reshape(
+            img.height, img.step)[:, :img.width * 3].reshape(img.height, img.width, 3).copy()
+        for ui, vi in zip(u.astype(int), v.astype(int)):
+            if 1 &lt;= ui &lt; img.width - 1 and 1 &lt;= vi &lt; img.height - 1:
+                arr[vi - 1:vi + 2, ui - 1:ui + 2, :] = (0, 255, 0)   # bright green dot
+        out = Image()
+        out.header = img.header
+        out.height, out.width, out.encoding = img.height, img.width, img.encoding
+        out.step = img.width * 3
+        out.data = arr.tobytes()
+        self.pub.publish(out)
+
+
+def main():
+    rclpy.init()
+    node = ProjectScan()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()</pre>
+
+<p>Run it with the YOLOE add-on running with <code>enable_overlay:=true</code> (step&nbsp;1b) and your two static transforms from step&nbsp;3 running, passing in your step&nbsp;2 calibration:</p>
+
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">python3 project_scan.py --ros-args \
+  -p intrinsics:="[fx, fy, cx, cy]" -p distortion_model:=equidistant \
+  -p distortion:="[k1, k2, k3, k4]" -p letterbox:=false</pre>
+
+<p>Write every number with a decimal point (<code>1000.0</code>, not <code>1000</code>): <code>intrinsics</code>, <code>distortion</code> and the other list parameters are declared as floating-point arrays, and ROS rejects a list of integers.</p>
+
+<p>The scan is one horizontal slice, so you get a line of dots across the image at the height of the lidar plane. Keep the robot still, then put a box or pole at about 0.8, 1.5 and 2.5&nbsp;m, to the left, in the centre and to the right. The dots should sit on the object's edges and on the walls. Then read the mistake from the pattern:</p>
+
+<table style="border-collapse:collapse;width:100%;font-size:14px;margin:12px 0;">
+  <thead>
+    <tr style="background:#f0f0f0;">
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">What you see</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Likely cause</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">All dots shifted sideways by the same number of pixels, near or far</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Camera yaw is off</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Dots on near objects shifted more than dots on far ones</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">A lateral translation error (parallax); a pure yaw error doesn't change with range in the image</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Dots fit in the middle of the image but drift apart towards the left and right edges</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Lens distortion, or wrong intrinsics</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">The whole line sits too high or too low</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Camera pitch or height is off</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Right only if you flip stretch and letterbox</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">You picked the wrong resize in step&nbsp;2</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Dots mirrored left to right</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Sign error in the optical rotation, or in the yaw</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Nothing visible</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Dots behind the camera, the TF lookup failing (check the node's log), or the overlay isn't publishing</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>Save a screenshot of the good result for Milestone&nbsp;3, and note the values that produced it.</p>
+
+<div style="border-left:4px solid #2b7;background:#eefaf1;padding:10px 14px;border-radius:4px;margin:14px 0;">
+  <strong>Done when:</strong> at all nine test positions (three ranges, three directions) the dots sit on the object's edges to within a few pixels in the 640 frame, and you have the screenshot.
+</div>
+
+<h3 style="color:#0b5;border-bottom:1px solid #d8dee4;padding-bottom:6px;margin-top:32px;">5. From a box to a bearing</h3>
+
+<p>Steps&nbsp;5 to&nbsp;8 explain what the localiser in step&nbsp;9 does. Read them first, then run the node and use each step's <strong>Done when</strong> check to test that part of it.</p>
+
+<p><img src="https://raw.githubusercontent.com/briandeegan82/QB3rt_rb3/main/docs/figures/part3/part3_geometry.png" alt="Top-down geometry: camera bearing ray and lidar range ray to the cone, parallax between them, map frame, and lidar_yaw = π note" style="max-width:100%;height:auto;border:1px solid #d8dee4;border-radius:6px;padding:6px;background:#fff;"></p>
+
+<p>For the left edge, right edge and centre of the box:</p>
+<ol>
+  <li>Take the pixel in the 640-frame (<em>u</em>, <em>v</em>), using the box centre row for <em>v</em>.</li>
+  <li>Map it back to the 1920 &times; 1080 image with the formula from step&nbsp;2.</li>
+  <li>Undistort it with your model's function (step&nbsp;2) to a unit-plane point, and rotate it into the lidar frame with the transform from TF:
+    <div style="background:#f6f8fa;border:1px solid #d8dee4;padding:10px 14px;border-radius:6px;margin:8px 0;font-family:Consolas,Menlo,monospace;">
+      <strong>d</strong><sub>c</sub> = [x<sub>n</sub>, y<sub>n</sub>, 1]<sup>T</sup> &nbsp;(from undistort(u<sub>c</sub>, v<sub>c</sub>)),&nbsp;&nbsp;&nbsp;&nbsp;
+      <strong>d</strong><sub>l</sub> = R<sub>lc</sub> <strong>d</strong><sub>c</sub>,&nbsp;&nbsp;&nbsp;&nbsp;
+      &theta; = atan2(d<sub>l,y</sub>, d<sub>l,x</sub>)
+    </div>
+  </li>
+</ol>
+
+<p>Don't shortcut this to <code>atan((u - cx)/fx)</code>. That's only the bearing if the camera looks level along the robot's x axis. Any tilt, yaw or roll mixes the pixel column into the other axes, and the brief specifically warns about it.</p>
+
+<p>Two details will bite you:</p>
+<ul>
+  <li><strong>Parallax.</strong> The camera sits a few centimetres from the lidar (7&nbsp;cm forward in the placeholder transform). If you pretend the camera ray starts at the lidar, the bearing error is roughly offset &times; sin(angle off the offset direction) / range: zero for an object dead ahead, about 2&deg; for one 45&deg; to the side at 1.5&nbsp;m, and larger close in. Measure bearings from the camera's origin instead: express that origin <code>o</code> in the lidar frame (it's the translation of the camera-to-lidar transform) and compute <code>atan2</code> of <code>p - o</code> for every scan point <code>p</code>.</li>
+  <li><strong>The &pi; wrap.</strong> If your unit's <code>lidar_yaw</code> is &pi; (you checked this in step&nbsp;3), the lidar's zero angle points at the rear and anything in front of the robot is near &plusmn;&pi;. A test like <code>lo &lt;= theta &lt;= hi</code> fails at the wrap. Compare against the centre ray with a wrapped difference.</li>
+</ul>
+
+<div style="border-left:4px solid #2b7;background:#eefaf1;padding:10px 14px;border-radius:4px;margin:14px 0;">
+  <strong>Done when:</strong> for a thin pole at about 1.5&nbsp;m, straight ahead and well to each side, the camera bearing of the box centre agrees with the bearing of the pole's lidar points (both measured from the camera origin) to within about 1&deg;.
+</div>
+
+<h3 style="color:#0b5;border-bottom:1px solid #d8dee4;padding-bottom:6px;margin-top:32px;">6. Range from the lidar</h3>
+
+<p>First check that the lidar can see your target at all. The scan is a single plane about 0.255&nbsp;m above the floor (step&nbsp;3). Anything shorter &mdash; a small training cone, a cat, a dog lying down &mdash; passes under it, and the localiser will find the wall behind or nothing at all. Put the object in front of the robot and look at <code>/scan</code> in RViz: if no points land on it, ask a demonstrator what height the mission objects are before going further.</p>
+
+<p>Then pick the scan points that fall inside the box's angular span, then choose the object's cluster:</p>
+<ol>
+  <li>Keep only the middle 60% of the span, so that points on the wall just beside the object don't leak in.</li>
+  <li>Sort the points by bearing and split them wherever neighbouring points are more than about 0.10&nbsp;m apart. Drop clusters of fewer than 3 points.</li>
+  <li>Take the cluster with the smallest median distance. That's the object, not the wall behind it.</li>
+  <li>Take the cluster's mean as the lidar's view of the object.</li>
+</ol>
+
+<p>The lidar sees the near face of the object, not its centre. The brief scores against the centre, so add a depth offset along the ray, roughly the object's radius. Make it a per-class number in YAML. You'll see its absence as a constant radial error in step&nbsp;10, which is a good thing to find and fix.</p>
+
+<p>Some objects will fight you. A cyclist or a pedestrian shows up as a few separate patches (wheels, legs), so a 0.10&nbsp;m gap threshold will split it into pieces. Use a bigger gap for those classes, or merge clusters. If something else stands in front of the target in the same direction, the nearest-cluster rule picks the wrong thing. The Room&nbsp;2 gate in step&nbsp;8 catches this only when the thing in front lies outside Room&nbsp;2; when it's passing through (someone walking by), the confirmation window in step&nbsp;8 rejects the stray estimates.</p>
+
+<div style="border-left:4px solid #2b7;background:#eefaf1;padding:10px 14px;border-radius:4px;margin:14px 0;">
+  <strong>Done when:</strong> with the target about 0.5&nbsp;m in front of a wall, the chosen cluster is on the target, not the wall, and with the robot stationary the range (including <code>depth_offset</code>) matches a tape measurement to the target's centre to within a few centimetres.
+</div>
+
+<h3 style="color:#0b5;border-bottom:1px solid #d8dee4;padding-bottom:6px;margin-top:32px;">7. Timing</h3>
+
+<p>Three times are in play: when the image was taken, when the scan was taken (a sweep takes about 0.1&nbsp;s), and when your node runs. Inference and transport make the third later than the first, by the <code>now-det</code> delay you measured in step&nbsp;1e (about 0.7 to 0.85&nbsp;s on qb3rt-42), and the robot has moved in between. Over a delay that long, using "now" instead of the image time would cost far more than the numbers below. At 0.4&nbsp;rad/s, 0.1&nbsp;s is 2.3&deg;, which is 6&nbsp;cm at 1.5&nbsp;m. That's a real chunk of your error budget.</p>
+
+<p>Do this instead of using "now":</p>
+<ol>
+  <li>Keep the last 30 or so scans in a buffer. At 10&nbsp;Hz that's about 3&nbsp;s, which covers the detection delay with room to spare.</li>
+  <li>For each detection, pick the scan whose stamp is nearest the detection's stamp.</li>
+  <li>Express that scan's points in the lidar frame <em>as it was at the image time</em> (explained below).</li>
+  <li>Turn the final point into the map frame using TF at the image time as well.</li>
+</ol>
+
+<p><strong>How the time-shift works.</strong> The scan's points are in <code>laser_frame</code> at the scan time <em>t<sub>s</sub></em>. You want them in <code>laser_frame</code> at the image time <em>t<sub>i</sub></em>: where the lidar would have seen them had it scanned at the instant the picture was taken. A plain TF lookup can't do this, because it relates two frames at <em>one</em> time. <code>lookup_transform_full</code> relates two frames at two <em>different</em> times by routing through a <strong>fixed frame</strong>, one you are willing to treat as not moving between <em>t<sub>s</sub></em> and <em>t<sub>i</sub></em>:</p>
+
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">laser_frame @ t_s  -&gt;  odom @ t_s   (where the lidar was when it scanned)
+odom @ t_s  ==  odom @ t_i          (the assumption: odom didn't move)
+odom @ t_i  -&gt;  laser_frame @ t_i   (where the lidar was when the image was taken)</pre>
+
+<p>The walls and the object didn't move; only the robot did. Passing the points through a world-fixed frame therefore moves them by exactly the robot's motion between the two times. In the starter code (step&nbsp;9, <code>scan_points</code>) the call is:</p>
+
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">tf = self.tf.lookup_transform_full(
+    self.g('laser_frame'), Time.from_msg(stamp),               # target frame, at the image time
+    scan.header.frame_id, Time.from_msg(scan.header.stamp),    # source frame, at the scan time
+    self.g('fixed_frame'), Duration(seconds=0.1))              # fixed frame (odom), timeout</pre>
+
+<p>Why <code>odom</code> and not <code>map</code>? Both are world-fixed in principle, but <code>map &rarr; odom</code> jumps whenever the localisation corrects its estimate: slam_toolbox while mapping, AMCL when you localise on a saved map (<code>localization.launch.py</code>). If a correction lands between <em>t<sub>s</sub></em> and <em>t<sub>i</sub></em>, routing through <code>map</code> would add that jump to your points. <code>odom</code> drifts slowly but never jumps, and over 0.1&nbsp;s its drift is negligible. This only works if the image and scan stamps come from the same clock, which you checked in step&nbsp;1e.</p>
+
+<p>To show it matters, add an ablation to your report: run the same trials with the time-shift switched off and compare the errors, moving and stationary.</p>
+
+<div style="border-left:4px solid #2b7;background:#eefaf1;padding:10px 14px;border-radius:4px;margin:14px 0;">
+  <strong>Done when:</strong> with the robot turning on the spot at about 0.4&nbsp;rad/s in front of a stationary target, the map-frame estimates with the time-shift on scatter clearly less than with it off.
+</div>
+
+<h3 style="color:#0b5;border-bottom:1px solid #d8dee4;padding-bottom:6px;margin-top:32px;">8. Confirm, then report once</h3>
+
+<p>A single detection can be wrong, so only report when the estimate is stable.</p>
+
+<ul>
+  <li><strong>Gate each estimate.</strong> Class equals the target (compare case-insensitively), score above your threshold from step&nbsp;1c (0.4 is only a placeholder), a cluster was found, range between 0.3 and 3.5&nbsp;m, and the point is inside Room&nbsp;2. Take Room&nbsp;2's limits from the published floor plan and keep them in YAML. The gate also protects you from the distractor in Room&nbsp;1.</li>
+  <li><strong>Keep a rolling window.</strong> Store the last 15 map-frame estimates. When at least <em>N</em> = 5 of them are within 0.15&nbsp;m of their median, you're confirmed. Report the mean of those inliers.</li>
+  <li><strong>Tune it, and say how.</strong> A larger <em>N</em> and a tighter spread give fewer false reports but take longer, and the mission awards points for time (4 minutes or under is the top band).</li>
+  <li><strong>Report once.</strong> Publish a <code>PointStamped</code> with <code>frame_id: map</code> and a QoS of reliable and transient local with depth 1. Then set a flag and never publish again, because only the first report counts. Also write <code>mission_results.yaml</code> to your home directory with the target, x, y, the number of detections used and the elapsed seconds.</li>
+  <li><strong>Then stop.</strong> In Part&nbsp;4 you will cancel the Nav2 goal at this point.</li>
+</ul>
+
+<p>The brief has you write <code>mission_results.yaml</code> and also says a provided logger node records the first report. Ask a demonstrator which one owns the file, so that they don't overwrite each other.</p>
+
+<div style="border-left:4px solid #2b7;background:#eefaf1;padding:10px 14px;border-radius:4px;margin:14px 0;">
+  <strong>Done when:</strong> with the target in Room&nbsp;2, exactly one point appears on <code>/mission/object_location</code>; a <code>ros2 topic echo</code> started <em>after</em> the report still receives it (the command is just after the Debug table); and with only the distractor in view, nothing is reported.
+</div>
+
+<h3 style="color:#0b5;border-bottom:1px solid #d8dee4;padding-bottom:6px;margin-top:32px;">9. The localiser node</h3>
+
+<p>Here is a complete starting point that implements steps&nbsp;5 to&nbsp;8, using your results from steps&nbsp;2 and&nbsp;3. It needs <code>camera_geometry.py</code> from step&nbsp;4 in the same directory. The geometry module has been tested offline and the node passes a syntax check, but I haven't run it on a robot, and you're responsible for every line you submit, so read it, break it on purpose and improve it. The exercises after the code are a good place to start.</p>
+
+<p>Parameters live in YAML, not in code. Put this in <code>config/localiser.yaml</code>. Every number marked as a placeholder is something you measure or look up &mdash; keep the decimal points (see step&nbsp;4):</p>
+
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">object_localiser:
+  ros__parameters:
+    camera_frame: imx577_optical_frame
+    laser_frame: laser_frame
+    fixed_frame: odom
+    intrinsics: [0.0, 0.0, 0.0, 0.0]     # fx, fy, cx, cy at 1920x1080: your calibration
+    distortion_model: equidistant        # or plumb_bob, from your step 2 model choice
+    distortion: [0.0, 0.0, 0.0, 0.0]     # coefficients for that model (4 equidistant, 5 plumb_bob)
+    letterbox: false                     # from the step 2 check
+    min_score: 0.4                       # placeholder: set from your step 1c scores
+    central_fraction: 0.6
+    cluster_gap: 0.10
+    min_cluster_points: 3
+    depth_offset: 0.0                    # per class, from step 10
+    range_limits: [0.3, 3.5]
+    room2_limits: [0.0, 0.0, 0.0, 0.0]   # xmin, xmax, ymin, ymax in map: from the floor plan
+    window: 15
+    n_confirm: 5
+    spread_max: 0.15</pre>
+
+<p>Run it with the target from the command line, as <code>mission.launch.py</code> eventually will:</p>
+
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">python3 object_localiser.py --ros-args --params-file config/localiser.yaml -p target:="traffic cone"</pre>
+
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">#!/usr/bin/env python3
+'''Starter localiser: YOLOE box + lidar range -&gt; map-frame point, reported once.'''
+import collections
+import os
+import time
+
+import numpy as np
+import rclpy
+import yaml
+from geometry_msgs.msg import PointStamped
+from qrb_ros_vision_msgs.msg import Detection2DWithMaskArray
+from rclpy.duration import Duration
+from rclpy.node import Node
+from rclpy.qos import (DurabilityPolicy, HistoryPolicy, QoSProfile,
+                       ReliabilityPolicy, qos_profile_sensor_data)
+from rclpy.time import Time
+from sensor_msgs.msg import LaserScan
+from tf2_ros import Buffer, TransformListener, TransformException
+
+from camera_geometry import CameraModel, to_matrix
+
+
+def wrap(a):
+    '''Wrap angles to [-pi, pi). Needed because lidar_yaw = pi puts ahead near +-pi.'''
+    return (a + np.pi) % (2 * np.pi) - np.pi
+
+
+def secs(stamp):
+    return stamp.sec + stamp.nanosec * 1e-9
+
+
+class Localiser(Node):
+    def __init__(self):
+        super().__init__('object_localiser')
+        p = self.declare_parameter
+        p('target', 'traffic cone')
+        p('camera_frame', 'imx577_optical_frame')
+        p('laser_frame', 'laser_frame')
+        p('fixed_frame', 'odom')
+        p('map_frame', 'map')
+        p('intrinsics', [0.0, 0.0, 0.0, 0.0])        # fx, fy, cx, cy for 1920x1080
+        p('distortion_model', 'equidistant')         # or plumb_bob, from step 2
+        p('distortion', [0.0, 0.0, 0.0, 0.0])        # 4 (equidistant) or 5 (plumb_bob) values
+        p('cam_size', [1920, 1080])
+        p('model_size', [640, 640])
+        p('letterbox', False)                        # set from the step 2 check
+        p('min_score', 0.4)
+        p('central_fraction', 0.6)
+        p('cluster_gap', 0.10)
+        p('min_cluster_points', 3)
+        p('depth_offset', 0.0)                       # metres along the ray
+        p('range_limits', [0.3, 3.5])
+        p('room2_limits', [0.0, 0.0, 0.0, 0.0])      # xmin, xmax, ymin, ymax in map
+        p('window', 15)
+        p('n_confirm', 5)
+        p('spread_max', 0.15)
+        p('results_path', os.path.expanduser('~/mission_results.yaml'))
+        g = lambda n: self.get_parameter(n).value
+        self.g = g
+        self.target = ' '.join(g('target').lower().split())
+        self.t0 = time.monotonic()
+        self.reported = False
+
+        try:
+            self.cam = CameraModel(g('intrinsics'), g('distortion'),
+                                   g('distortion_model'), g('letterbox'),
+                                   tuple(g('cam_size')), tuple(g('model_size')))
+            xmin, xmax, ymin, ymax = g('room2_limits')
+            if not (xmin &lt; xmax and ymin &lt; ymax):
+                raise ValueError('room2_limits are not set: take Room 2\'s limits '
+                                 'from the floor plan')
+        except ValueError as e:
+            self.get_logger().fatal(str(e))
+            raise SystemExit(1)
+
+        self.tf = Buffer()
+        self.tf_listener = TransformListener(self.tf, self, spin_thread=True)
+        self.scans = collections.deque(maxlen=30)
+        self.estimates = collections.deque(maxlen=g('window'))
+
+        self.create_subscription(LaserScan, '/scan', self.scans.append,
+                                 qos_profile_sensor_data)
+        self.create_subscription(Detection2DWithMaskArray, '/yoloe/detections',
+                                 self.on_detections, 10)
+        latched = QoSProfile(depth=1, history=HistoryPolicy.KEEP_LAST,
+                             reliability=ReliabilityPolicy.RELIABLE,
+                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.pub = self.create_publisher(PointStamped, '/mission/object_location',
+                                         latched)
+        self.get_logger().info(f'looking for {self.target!r}')
+
+    # -- geometry ------------------------------------------------------------
+    def ray(self, u, v, R):
+        '''Direction of the pixel ray in the lidar frame (R = laser&lt;-camera).'''
+        uc, vc = self.cam.model_to_cam(u, v)
+        xn, yn = self.cam.undistort(uc, vc)[0]
+        return R @ np.array([xn, yn, 1.0])
+
+    def scan_points(self, scan, stamp):
+        '''Scan points in the lidar frame as it was at stamp (time-shifted via odom).'''
+        r = np.asarray(scan.ranges, dtype=float)
+        a = scan.angle_min + np.arange(r.size) * s.angle_increment
+        ok = np.isfinite(r) &amp; (r &gt; scan.range_min) &amp; (r &lt; scan.range_max)
+        pts = np.vstack([r[ok] * np.cos(a[ok]), r[ok] * np.sin(a[ok]),
+                         np.zeros(ok.sum()), np.ones(ok.sum())])
+        tf = self.tf.lookup_transform_full(
+            self.g('laser_frame'), Time.from_msg(stamp),
+            scan.header.frame_id, Time.from_msg(scan.header.stamp),
+            self.g('fixed_frame'), Duration(seconds=0.1))
+        return (to_matrix(tf) @ pts)[:3]
+
+    def range_cluster(self, pts, o, d_left, d_right, d_centre):
+        '''Nearest cluster of scan points inside the box span, seen from the camera.'''
+        th_c = np.arctan2(d_centre[1], d_centre[0])
+        half = abs(wrap(np.arctan2(d_right[1], d_right[0]) -
+                        np.arctan2(d_left[1], d_left[0]))) / 2.0
+        half *= self.g('central_fraction')
+        rel = pts[:2] - o[:2, None]
+        dth = wrap(np.arctan2(rel[1], rel[0]) - th_c)
+        sel = np.abs(dth) &lt;= half
+        if sel.sum() &lt; self.g('min_cluster_points'):
+            return None
+        order = np.argsort(dth[sel])
+        P = pts[:2, sel][:, order]
+        breaks = np.linalg.norm(np.diff(P, axis=1), axis=0) &gt; self.g('cluster_gap')
+        groups = np.split(np.arange(P.shape[1]), np.nonzero(breaks)[0] + 1)
+        groups = [k for k in groups if len(k) &gt;= self.g('min_cluster_points')]
+        if not groups:
+            return None
+        best = min(groups, key=lambda k: np.median(np.linalg.norm(P[:, k] - o[:2, None], axis=0)))
+        c = P[:, best].mean(axis=1)
+        away = (c - o[:2]) / np.linalg.norm(c - o[:2])
+        return c + self.g('depth_offset') * away
+
+    # -- main callback -------------------------------------------------------
+    def on_detections(self, msg):
+        if self.reported or not self.scans:
+            return
+        stamp = msg.header.stamp
+        scan = min(self.scans, key=lambda s: abs(secs(s.header.stamp) - secs(stamp)))
+        for item in msg.array:
+            det = item.detection
+            if not det.results:
+                continue
+            hyp = det.results[0].hypothesis
+            if ' '.join(hyp.class_id.lower().split()) != self.target:
+                continue
+            if hyp.score &lt; self.g('min_score'):
+                continue
+            try:
+                p_map = self.localise(det, scan, stamp)
+            except TransformException as e:
+                self.get_logger().warn(f'TF: {e}', throttle_duration_sec=2.0)
+                continue
+            if p_map is not None:
+                self.add_estimate(p_map)
+
+    def localise(self, det, scan, stamp):
+        cam, laser = self.g('camera_frame'), self.g('laser_frame')
+        # camera -&gt; laser is static; TF includes lidar_yaw
+        T = to_matrix(self.tf.lookup_transform(laser, cam, Time()))
+        R, o = T[:3, :3], T[:3, 3]
+        cx_b, cy_b = det.bbox.center.position.x, det.bbox.center.position.y
+        w = det.bbox.size_x
+        d_l = self.ray(cx_b - w / 2, cy_b, R)
+        d_r = self.ray(cx_b + w / 2, cy_b, R)
+        d_c = self.ray(cx_b, cy_b, R)
+        pts = self.scan_points(scan, stamp)
+        hit = self.range_cluster(pts, o, d_l, d_r, d_c)
+        if hit is None:
+            return None
+        rng = np.linalg.norm(hit - o[:2])
+        lo, hi = self.g('range_limits')
+        if not lo &lt;= rng &lt;= hi:
+            return None
+        M = to_matrix(self.tf.lookup_transform(
+            self.g('map_frame'), laser, Time.from_msg(stamp), Duration(seconds=0.2)))
+        p = M @ np.array([hit[0], hit[1], 0.0, 1.0])
+        xmin, xmax, ymin, ymax = self.g('room2_limits')
+        if not (xmin &lt;= p[0] &lt;= xmax and ymin &lt;= p[1] &lt;= ymax):
+            return None
+        return p[:2]
+
+    def add_estimate(self, p):
+        self.estimates.append(p)
+        E = np.array(self.estimates)
+        med = np.median(E, axis=0)
+        inliers = E[np.linalg.norm(E - med, axis=1) &lt; self.g('spread_max')]
+        if len(inliers) &gt;= self.g('n_confirm'):
+            self.report(inliers.mean(axis=0), len(inliers))
+
+    def report(self, p, n):
+        self.reported = True            # first report only: never publish again
+        msg = PointStamped()
+        msg.header.frame_id = self.g('map_frame')
+        msg.header.stamp = self.get_clock().now().to_msg()
+        msg.point.x, msg.point.y = float(p[0]), float(p[1])
+        self.pub.publish(msg)
+        elapsed = time.monotonic() - self.t0
+        with open(self.g('results_path'), 'w') as f:
+            yaml.safe_dump({'target': self.target, 'x': float(p[0]), 'y': float(p[1]),
+                            'detections_used': int(n),
+                            'elapsed_s': round(elapsed, 1)}, f)
+        self.get_logger().info(f'reported ({p[0]:.2f}, {p[1]:.2f}) from {n} detections')
+
+
+def main():
+    rclpy.init()
+    node = Localiser()
+    try:
+        rclpy.spin(node)
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()</pre>
+
+<p>Known gaps, on purpose:</p>
+<ul>
+  <li>Until you fill in <code>intrinsics</code> and <code>room2_limits</code>, the node refuses to start and says which one is missing. That is deliberate: a localiser with made-up numbers is worse than one that refuses to run.</li>
+  <li>The camera ray is measured against the scan <em>plane</em>, so it ignores vertical angle. That's fine as long as the object crosses the plane (step&nbsp;6 checks this), but a very tilted camera would make the box's horizontal span less exact.</li>
+  <li>It stops at the report. Cancelling Nav2 and stopping the robot is for the mission node in Part&nbsp;4.</li>
+  <li>The elapsed time counts from the node's start. The brief's clock starts at launch, so pass the launch time in when you integrate.</li>
+  <li><code>scan_points</code> shifts the whole scan as one rigid cloud at its header stamp; it doesn't deskew individual rays across the ~0.1&nbsp;s sweep. At spin rates that's a second-order error, but it belongs in your error-budget discussion.</li>
+</ul>
+
+<p>Exercises. Each one is something the brief or this guide asks for that the starter code doesn't yet do, or a part of it you should be able to defend:</p>
+<ol>
+  <li><strong>Per-class depth offset.</strong> Step&nbsp;6 asks for a per-class offset in YAML; the code has one number. Change <code>depth_offset</code> to a per-class mapping and use the detection's class.</li>
+  <li><strong>Time-shift switch.</strong> The step&nbsp;7 ablation needs the time-shift on and off. Add a <code>time_shift</code> parameter that, when false, uses the latest scan (<code>self.scans[-1]</code>) as-is without <code>lookup_transform_full</code> and looks up <code>map &larr; laser</code> at <code>Time()</code> ("now") instead of <code>Time.from_msg(stamp)</code>.</li>
+  <li><strong>The wrap.</strong> Suppose the box straddles &plusmn;&pi; in the lidar frame. Trace <code>range_cluster</code> by hand with a few made-up angles and show that it still selects the right points, or fix it if it doesn't.</li>
+  <li><strong>TF failure.</strong> Stop whatever publishes <code>map &rarr; odom</code> (slam_toolbox while mapping, AMCL in <code>localization.launch.py</code>) for a few seconds while the node runs, then restart it. What does the node log, does it recover, and is that the behaviour you want? (Stopping a static transform publisher won't test this: static transforms stay in the TF buffer once received.)</li>
+  <li><strong>Confirmation.</strong> Feed <code>add_estimate</code> a scripted sequence (for example, ten good estimates with three outliers mixed in) and check when it confirms and what it reports. Then justify your <code>n_confirm</code> and <code>spread_max</code>.</li>
+  <li><strong>Elapsed time.</strong> Take the mission start time as a parameter so <code>elapsed_s</code> matches the brief's clock.</li>
+</ol>
+
+<h3 style="color:#0b5;border-bottom:1px solid #d8dee4;padding-bottom:6px;margin-top:32px;">10. Measure the error and write it up</h3>
+
+<p>The brief asks for an error budget: one object, five surveyed positions, and an argument from your data about where the error comes from. Do it in this order.</p>
+
+<ol>
+  <li>Mark five positions in the arena and measure them from the pad with a tape, in the map frame. This assumes the map's origin is on the pad with +x along the marked arrow, which holds if you started mapping there facing the arrow; if not, find where the origin and +x axis are on the floor first. Put the object on each.</li>
+  <li>With the robot stationary, collect about 20 estimates per position and record each. Use the raw per-detection map points, not the confirmed mean, so you can see the scatter.</li>
+  <li>For each, split the error into a <strong>range</strong> part (along the line from the camera to the object) and a <strong>cross-range</strong> part (perpendicular to it).</li>
+  <li>Repeat a couple of positions while the robot is moving, with and without the time-shift from step&nbsp;7.</li>
+</ol>
+
+<p>With <strong>o</strong> the camera's map position and <strong>u</strong> the unit vector from <strong>o</strong> to the true position <strong>p</strong><sub>true</sub>, the components of an estimate <strong>p</strong> are:</p>
+
+<div style="background:#f6f8fa;border:1px solid #d8dee4;padding:10px 14px;border-radius:6px;margin:8px 0;font-family:Consolas,Menlo,monospace;">
+  e<sub>r</sub> = (<strong>p</strong> &minus; <strong>p</strong><sub>true</sub>) &middot; <strong>u</strong>,&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  e<sub>c</sub> = (<strong>p</strong> &minus; <strong>p</strong><sub>true</sub>) &times; <strong>u</strong>
+</div>
+
+<p>In 2D the cross product is the scalar <em>a<sub>x</sub> u<sub>y</sub> &minus; a<sub>y</sub> u<sub>x</sub></em>, where <strong>a</strong> = <strong>p</strong> &minus; <strong>p</strong><sub>true</sub>. With this sign convention, positive <em>e<sub>c</sub></em> means the estimate lies to the right of the camera-to-object line, as seen from the camera.</p>
+
+<p>Record one row per position, using the mean and standard deviation of the ~20 raw estimates:</p>
+
+<table style="border-collapse:collapse;width:100%;font-size:14px;margin:12px 0;">
+  <thead>
+    <tr style="background:#f0f0f0;">
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Position</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">True (x, y)</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Range from camera (m)</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Bearing (&deg;)</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Mean <em>e<sub>r</sub></em> (cm)</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Std <em>e<sub>r</sub></em> (cm)</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Mean <em>e<sub>c</sub></em> (cm)</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Std <em>e<sub>c</sub></em> (cm)</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Moving?</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Time-shift</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">P1</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">no</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">on</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">&hellip;</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"></td>
+    </tr>
+  </tbody>
+</table>
+
+<p>Then each error source leaves a different signature:</p>
+
+<table style="border-collapse:collapse;width:100%;font-size:14px;margin:12px 0;">
+  <thead>
+    <tr style="background:#f0f0f0;">
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Source</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">What it looks like in the data</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">How to isolate it</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Camera extrinsic (yaw, translation)</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Not an error proportional to range: the camera only chooses which lidar points to use, so a small error slides the selection window. It shows up as a cross-range bias of at most about the object's half-width (the window catches one side of the object), or as missed or wrong clusters once the window slides off it, worst for narrow or distant objects</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Compare cross-range error and how often a cluster is found at near and far, left and right positions; vary <code>central_fraction</code></td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Lidar extrinsic (<code>laser_frame</code> mount, <code>lidar_yaw</code>)</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Moves the point directly: a yaw error gives cross-range error that grows with range; a translation error is a constant offset in the robot frame</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Surveyed object at several bearings and ranges; check <code>tf2_echo base_link laser_frame</code> against the robot</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Timing</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Error only when moving, along the direction of motion</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Stationary against moving, time-shift on against off</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Clustering and depth offset</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">A constant range error, about the object's radius, differing by class</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Mean of <em>e<sub>r</sub></em> over all positions, before and after setting <code>depth_offset</code></td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Lidar range noise</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Scatter among repeated stationary estimates</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Standard deviation at one position</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Localisation (SLAM or AMCL, and odometry)</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">One shift shared by every object in a run, differing between runs</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Same object and position over several runs and maps</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Confirmation rule</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">The reported mean differing from the best estimate, depending on <em>N</em></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Vary <code>n_confirm</code> and <code>spread_max</code></td>
+    </tr>
+  </tbody>
+</table>
+
+<p>Now argue from the numbers. A good write-up says, for each source, how many centimetres it contributes, how you know, and which one dominates your final position error, including the ones that turned out to be negligible.</p>
+
+<h3 style="color:#0b5;border-bottom:1px solid #d8dee4;padding-bottom:6px;margin-top:32px;">Debug</h3>
+
+<p>Run these in a shell on the robot (an interactive <code>ssh</code> login is fine; for a one-shot command use <code>ssh &lt;unit&gt; 'bash -lc "ros2 ..."'</code> as in 1a so <code>ROS_DOMAIN_ID</code> and CycloneDDS are set).</p>
+
+<table style="border-collapse:collapse;width:100%;font-size:14px;margin:12px 0;">
+  <thead>
+    <tr style="background:#f0f0f0;">
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">What you see</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Usually</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Try</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">No detections at all</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">YOLOE isn't running, the object isn't in view, or the score threshold is too high</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>ros2 topic hz /yoloe/detections</code> with the object in front; lower the <code>score_thres</code> launch argument (the detector's threshold, separate from the localiser's <code>min_score</code>) while testing</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>Inference graph init fail</code> / <code>Failed to find graph</code> at launch</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Model built for the wrong arch (V73 vs V68), a 2.50 model on the 2.49 runtime (<code>Using newer context binary on old SDK</code>), or a previous crash left the DSP graph wedged</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Try <code>yoloe_coco80_qa249.bin</code> (1a); check the QAIRT backend log line (1a); if <code>/opt/qairt-2.50</code> is missing, install it (<a href="#appendix-upgrade-a-unit-to-qairt-250-yourself">Appendix</a>); for a wedged graph see 1b</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Whole YOLOE pipeline died at once</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>enable_overlay:=true</code> crashed on an out-of-bounds box &mdash; it takes the container (camera + inference) with it</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>qb3rt-status</code> shows the add-on is down; rerun <code>qb3rt-up --addon ...</code> with <code>enable_overlay:=false</code> (the settle wait is built in)</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Localiser exits at startup</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>intrinsics</code>, <code>distortion</code> or <code>room2_limits</code> not set or the wrong length</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">The fatal log line names the parameter</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Detections but never a report</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Target name doesn't match, or a TF error</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Read the node's log; print the class names and compare them as strings</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>Lookup would require extrapolation</code></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Image stamps from a different clock, or a TF buffer without data at that time</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Step&nbsp;1e stamp check; as a diagnostic, look up TF at <code>Time()</code> and note the difference</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Estimates at the wrong angle, always</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Yaw, the resize assumption, or mixing 640 and 1920 pixels</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Step&nbsp;4 overlay; flip <code>letterbox</code></td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Estimates land on the wall behind</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Central fraction too wide, gap too large, or the lidar plane misses the object</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Tighten both; check the object crosses the scan plane</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Estimates scatter when the robot turns</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">The time-shift is missing or stamps are off</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Compare stationary and moving errors</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">A cone reported at the wrong depth</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>depth_offset</code> unset</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><em>e<sub>r</sub></em> mean from step&nbsp;10</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Two reports, or none visible to a late subscriber</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">The one-shot flag, or the QoS</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>ros2 topic info /mission/object_location -v</code> should say reliable and transient local; echo it with matching QoS flags</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Wrong object reported</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Name matching, or the distractor in Room&nbsp;1</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Print <code>class_id</code>; check the Room&nbsp;2 gate</td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Slow to confirm</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>n_confirm</code> too high, spread too tight, or the NPU rate has dropped</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>ros2 topic hz /yoloe/detections</code>; relax one at a time</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>For Milestone&nbsp;3, have these ready: the overlay screenshot from step&nbsp;4, and the object published, which you can show with:</p>
+
+<pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">ros2 topic echo /mission/object_location --qos-reliability reliable --qos-durability transient_local</pre>
+
+<p>In the report, the Part&nbsp;3 section wants:</p>
+<ul>
+  <li>how you got the extrinsic and how you verified it, with the overlay screenshot;</li>
+  <li>the camera model: your calibration (K, the distortion model you chose and why, its coefficients and reprojection error) plus how the stream is cropped and scaled from the sensor, and which resize you found and how;</li>
+  <li>your association and confirmation logic, with the parameter values and why;</li>
+  <li>the error budget table, with the data behind each claim;</li>
+  <li>the time-shift ablation;</li>
+  <li>a short, honest paragraph on what failed and what you changed because of it.</li>
+</ul>
+
+<h3 id="appendix-upgrade-a-unit-to-qairt-250-yourself" style="color:#0b5;border-bottom:1px solid #d8dee4;padding-bottom:6px;margin-top:32px;">Appendix: Upgrade a unit to QAIRT 2.50 yourself</h3>
+
+<p>Skip this if the 1a checklist passed. Do it if any of these are missing: <code>yoloe_mission_qa250.bin</code>, <code>/opt/qairt-2.50/lib/libQnnHtp.so</code>, the <code>qairt</code> launch argument, or <code>yoloe_mission.yaml</code> and <code>yoloe_mission_quant.yaml</code> in <code>$C</code>. The mission model needs all three of the pieces below, so install all three even if only one looks missing:</p>
+
+<table style="border-collapse:collapse;width:100%;font-size:14px;margin:12px 0;">
+  <thead>
+    <tr style="background:#f0f0f0;">
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Piece</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Goes to (robot)</th>
+      <th style="border:1px solid #ccc;padding:6px 10px;text-align:left;">Comes from</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">QB3rt payload: <code>yolo_npu.launch.py</code> with the <code>qairt</code> argument, the mission label and quant YAMLs, and the current <code>qb3rt-up</code> / <code>qb3rt-down</code> / <code>qb3rt-status</code></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>/opt/qb3rt/install/share/QB3rt</code>, <code>/usr/local/bin</code></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">The public QB3rt repo, pushed by <code>deploy/update_project.sh</code></td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">QAIRT 2.50 runtime, about 110&nbsp;MB of libraries</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>/opt/qairt-2.50/{lib,dsp,bin}</code></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Qualcomm's public QAIRT SDK zip (about 2.6&nbsp;GB, no account needed), extracted by <code>fetch-qairt250.sh</code></td>
+    </tr>
+    <tr>
+      <td style="border:1px solid #ccc;padding:6px 10px;">Mission model</td>
+      <td style="border:1px solid #ccc;padding:6px 10px;"><code>/home/ubuntu/models/yoloe_mission_qa250.bin</code></td>
+      <td style="border:1px solid #ccc;padding:6px 10px;">The public QB3rt repo (<code>ansible/roles/qb3rt_base/files/yoloe/yoloe_mission_qa250.bin</code>)</td>
+    </tr>
+  </tbody>
+</table>
+
+<p>This is the same install the demonstrators' Ansible run does, with the same paths and permissions, so a later fleet update won't conflict with it. It doesn't touch the system QAIRT 2.49 packages, so the COCO and lab models keep working. To undo it, run <code>sudo rm -rf /opt/qairt-2.50</code> on the robot; <code>qairt:=auto</code> then falls back to the system runtime.</p>
+
+<p>Run steps&nbsp;1 to&nbsp;5 on your laptop, which must be on the same network as the robot. You need Linux, or WSL on Windows, with <code>git</code>, <code>rsync</code>, <code>curl</code>, <code>unzip</code> and <code>sha256sum</code>, and about 3&nbsp;GB of free disk. On the robot you only need the <code>ubuntu</code> login, which already has passwordless sudo.</p>
+
+<ol>
+  <li><strong>Set up SSH and stop the stack.</strong> <code>update_project.sh</code> opens about a dozen SSH connections, so install a key first or you will type the password at every one:
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">U=ubuntu@&lt;unit-ip&gt;
+ls ~/.ssh/id_*.pub || ssh-keygen -t ed25519     # make a key if you have none
+ssh-copy-id $U                                  # once per robot
+ssh $U qb3rt-down</pre>
+    <code>$U</code> only lasts for that shell, like <code>$C</code>.
+  </li>
+  <li><strong>Update the QB3rt payload.</strong> Get the repo, back up what the update overwrites, preview the changes, then run it:
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">git clone https://github.com/briandeegan82/QB3rt_rb3.git ~/QB3rt_rb3   # or, if you have it: git -C ~/QB3rt_rb3 pull
+cd ~/QB3rt_rb3</pre>
+    <strong>Back up</strong> everything <code>update_project.sh</code> replaces, into one file in the robot's home directory (about 0.5&nbsp;MB):
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">ssh $U 'cd / &amp;&amp; sudo tar -czf /home/ubuntu/qb3rt-backup-before-qairt250.tgz \
+  opt/qb3rt/install/share/QB3rt \
+  opt/qb3rt/install/lib/wave_rover_controller/wave_rover_bridge.py \
+  opt/qb3rt/install/share/wave_rover_controller/config/wave_rover_bridge.yaml \
+  etc/qb3rt/cyclonedds.xml etc/profile.d/qb3rt-ros-env.sh \
+  etc/sysctl.d/98-agv-dds.conf etc/udev/rules.d/80-movidius.rules \
+  usr/local/bin/qb3rt-up usr/local/bin/qb3rt-down usr/local/bin/qb3rt-status usr/local/lib/qb3rt \
+  etc/systemd/system/qb3rt-stack@.service etc/systemd/system/qb3rt-addon@.service &amp;&amp;
+  sudo chown ubuntu:ubuntu /home/ubuntu/qb3rt-backup-before-qairt250.tgz'</pre>
+    <strong>Preview</strong> what the update would do to the project files. This changes nothing on the robot:
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">for d in launch config urdf scripts behavior_trees rviz docs; do
+  rsync -rcn --delete -i --exclude=__pycache__ $d/ $U:/opt/qb3rt/install/share/QB3rt/$d/ | sed "s|^|$d/: |"
+done</pre>
+    Each line is one file: <code>&lt;f+++++++++</code> is a new file, <code>&lt;fcsT......</code> is a file whose contents will change, and <code>*deleting</code> is a file that will be <strong>removed</strong>. No output means nothing changes. Expect changes in <code>launch/</code>, <code>config/</code> and <code>docs/</code> on a unit that hasn't been updated. Look hard at any <code>*deleting</code> line, and at any changed file you remember editing: that's your work. Copy it to your home directory before going on. Any change in <code>launch/lidar_nav.launch.py</code> is the Part&nbsp;2 fix that stops AMCL running alongside slam_toolbox, so if your Part&nbsp;2 Nav2 tuning was done without it, recheck the tuning afterwards.<br><br>
+    <strong>Run the update:</strong>
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">deploy/update_project.sh --host $U</pre>
+    It mirrors <code>launch/</code>, <code>config/</code>, <code>scripts/</code> and the other project directories into <code>/opt/qb3rt/install/share/QB3rt</code> <strong>with delete</strong>, exactly as the preview showed. Keep your own files in your home directory on the robot, as steps&nbsp;1d and&nbsp;2 already ask. It also replaces the fleet's DDS and ROS environment files under <code>/etc</code>, the rover bridge and the <code>qb3rt-*</code> commands. Your unit's own settings aren't touched: domain ID, DDS peer, <code>drive_inverted</code> and <code>lidar_yaw</code> in <code>/etc/qb3rt/unit_conventions.yaml</code>, the serial udev rules and Wi-Fi. It finishes by running <code>qb3rt-status</code>.<br><br>
+    To <strong>undo</strong> it, restore the backup on the robot (<code>ssh $U</code>, then):
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">cd / &amp;&amp; sudo tar --warning=no-timestamp -xzf /home/ubuntu/qb3rt-backup-before-qairt250.tgz &amp;&amp; sudo systemctl daemon-reload</pre>
+    This puts every backed-up file back as it was. Files the update <em>added</em> stay, but nothing old refers to them.
+  </li>
+  <li><strong>Fetch the QAIRT 2.50 runtime.</strong> Still in <code>~/QB3rt_rb3</code>:
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">QAIRT_ZIP=~/Downloads/qairt-v2.50.0.260828.zip \
+  ansible/roles/qb3rt_base/files/qairt250/fetch-qairt250.sh</pre>
+    The script downloads the SDK from Qualcomm's Software Center to <code>QAIRT_ZIP</code>, resuming if the CDN stalls, and checks its SHA-256. It then extracts the 19 runtime files into <code>ansible/roles/qb3rt_base/files/qairt250/{lib,dsp,bin}/</code> (git ignores them) and lists them. If a classmate already has the zip, point <code>QAIRT_ZIP</code> at their copy and the download is skipped; the checksum is still verified. If the checksum fails, delete the zip and run the script again.
+  </li>
+  <li><strong>Install the runtime on the robot:</strong>
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">Q=ansible/roles/qb3rt_base/files/qairt250
+rsync -rz $Q/lib $Q/dsp $Q/bin $U:/tmp/qairt-2.50/
+ssh $U 'sudo sh -c "
+  for d in lib dsp bin; do install -d -m 0755 /opt/qairt-2.50/\$d; done &amp;&amp;
+  install -m 0644 /tmp/qairt-2.50/lib/* /opt/qairt-2.50/lib/ &amp;&amp;
+  install -m 0644 /tmp/qairt-2.50/dsp/* /opt/qairt-2.50/dsp/ &amp;&amp;
+  install -m 0755 /tmp/qairt-2.50/bin/* /opt/qairt-2.50/bin/" &amp;&amp; rm -rf /tmp/qairt-2.50'</pre>
+    No daemon restart is needed: the launch file points only the YOLOE container at these libraries, through <code>LD_LIBRARY_PATH</code> and <code>ADSP_LIBRARY_PATH</code>.
+  </li>
+  <li><strong>Install the mission model.</strong> Still in <code>~/QB3rt_rb3</code>, check the checksum of <code>yoloe_mission_qa250.bin</code> from the repo (or download it from <a href="https://github.com/briandeegan82/QB3rt_rb3/raw/main/ansible/roles/qb3rt_base/files/yoloe/yoloe_mission_qa250.bin">GitHub</a>) and copy it to the robot:
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">M=ansible/roles/qb3rt_base/files/yoloe/yoloe_mission_qa250.bin
+sha256sum $M
+# must print 3f4ab2047ac863f1a2da80c88cd17a14378f9b12b9b2380db4265bca8dad1aaf
+ssh $U 'mkdir -p /home/ubuntu/models'
+rsync -z $M $U:/home/ubuntu/models/</pre>
+    If you exported your own model in step&nbsp;1d, you still need steps&nbsp;1 to&nbsp;4; only this step changes.
+  </li>
+  <li><strong>Verify on the robot.</strong> Log in with an interactive <code>ssh $U</code>, start the base stack with <code>qb3rt-up full_stack</code>, and run the whole 1a checklist again: every line should now pass. Two further checks:
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">strings -n 6 /home/ubuntu/models/yoloe_mission_qa250.bin \
+  | grep -oE "v2\.[0-9]{2}\.[0-9]+\.[0-9]{6,}" | sort -u     # v2.50.0.260828221209: a 2.50 build
+ls -l /opt/qairt-2.50/lib /opt/qairt-2.50/dsp /opt/qairt-2.50/bin   # 10 + 8 + 1 files, owned by root</pre>
+    Then launch the mission model as in 1b and look for the backend line:
+    <pre style="background:#1e1e1e;color:#eaeaea;padding:12px 14px;border-radius:6px;overflow-x:auto;font-family:Consolas,Menlo,monospace;font-size:13.5px;line-height:1.45;">journalctl -u qb3rt-addon@yolo_npu | grep 'QAIRT backend'
+# yolo_npu: QAIRT backend /opt/qairt-2.50/lib/libQnnHtp.so (qairt:=auto)</pre>
+    If the line names <code>/usr/lib/libQnnHtp.so</code>, or the log shows <code>Using newer context binary on old SDK</code>, the launch didn't find <code>/opt/qairt-2.50/lib/libQnnHtp.so</code>: redo step&nbsp;4. If <code>ros2 launch QB3rt yolo_npu.launch.py --show-args</code> has no <code>qairt</code> argument, step&nbsp;2 didn't reach the robot: check its output for errors. Once the backend line is right, carry on with 1b and 1c.
+  </li>
+</ol>
