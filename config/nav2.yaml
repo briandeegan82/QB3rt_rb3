@@ -161,7 +161,10 @@ local_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
-        inflation_radius: 0.25
+        # 0.18: ~4 cm margin over the ~0.138 m circumscribed radius (diagonal
+        # corner). Was 0.25 — shrinks the halo so the robot drives closer to
+        # walls. Don't go below 0.14 or the planner can clip corners.
+        inflation_radius: 0.18
       # Send only deltas (full costmap each cycle is heavy over the wifi link).
       always_send_full_costmap: False
 
@@ -206,7 +209,7 @@ global_costmap:
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
-        inflation_radius: 0.25
+        inflation_radius: 0.18   # see local_costmap note; floor is ~0.14 m
       always_send_full_costmap: False
 
 planner_server:
