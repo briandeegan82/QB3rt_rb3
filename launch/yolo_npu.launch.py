@@ -53,7 +53,14 @@ def _nodes(context):
     input_image = LaunchConfiguration("input_image")
     enable_camera = LaunchConfiguration("enable_camera")
     model = LaunchConfiguration("model")
-    enable_overlay = LaunchConfiguration("enable_overlay")
+    overlay_on = (
+        LaunchConfiguration("enable_overlay").perform(context).lower() == "true"
+    )
+    overlay_mode = LaunchConfiguration("overlay_mode").perform(context)
+    if overlay_on and overlay_mode not in ("class", "stock"):
+        raise RuntimeError(
+            f"yolo_npu: overlay_mode:={overlay_mode} must be 'class' or 'stock'"
+        )
     use_sim_time = LaunchConfiguration("use_sim_time")
 
     # IMX577 colour camera -> cam0_stream1 (NV12) fed straight into the
@@ -117,6 +124,9 @@ def _nodes(context):
         ],
     )
 
+    # overlay_mode 'stock' keeps Qualcomm's YoloSegOverlayNode: faster (C++,
+    # intra-process image path) but hardcodes red for every class. 'class'
+    # renders per-class colours in the postprocess script instead.
     overlay = ComposableNode(
         package="qrb_ros_yolo_process",
         plugin="qrb_ros::yolo_process::YoloSegOverlayNode",
@@ -132,8 +142,26 @@ def _nodes(context):
             ("yolo_segment_result", "yoloe/detections"),
             ("yolo_segment_overlay", "yoloe/overlay"),
         ],
-        condition=IfCondition(enable_overlay),
     )
+
+    postprocess_params = [
+        "-p", "input_topic:=yolo_segment_tensor_output",
+        "-p", "output_topic:=yoloe/detections",
+        "-p", ["label_file:=", LaunchConfiguration("label_file")],
+        "-p", ["quant_params_file:=", LaunchConfiguration("quant_params_file")],
+        "-p", ["score_thres:=", LaunchConfiguration("score_thres")],
+        "-p", ["iou_thres:=", LaunchConfiguration("iou_thres")],
+        "-p", ["use_sim_time:=", use_sim_time],
+    ]
+    if overlay_on and overlay_mode == "class":
+        postprocess_params += [
+            "-p", "image_topic:=resized_image",
+            "-p", "overlay_topic:=yoloe/overlay",
+        ]
+
+    components = [camera, preprocess, inference]
+    if overlay_on and overlay_mode == "stock":
+        components.append(overlay)
 
     container_env = env if env else {}
     return [
@@ -143,12 +171,24 @@ def _nodes(context):
             namespace="",
             package="rclcpp_components",
             executable="component_container",
-            composable_node_descriptions=[camera, preprocess, inference, overlay],
+            composable_node_descriptions=components,
             additional_env=container_env,
             # The container holds camera + inference: if it dies, inference
             # is over, so shut the whole launch down and let the unit fail
             # instead of leaving the postprocess alone in an "active" unit.
             on_exit=Shutdown(reason="yoloe container exited"),
+            output="screen",
+        ),
+        ExecuteProcess(
+            cmd=[
+                "python3",
+                PathJoinSubstitution(
+                    [FindPackageShare("QB3rt"), "scripts",
+                     "yoloe_seg_postprocess.py"]
+                ),
+                "--ros-args",
+                *postprocess_params,
+            ],
             output="screen",
         ),
     ]
@@ -161,9 +201,12 @@ def generate_launch_description():
 
       cam0_stream1  (sensor_msgs/Image, NV12 from the IMX577 colour camera)
         -> CvTensorCommonProcessNode   : resize/normalize -> qrb_inference_input_tensor
+                                        (+ resized_image for the overlay)
         -> QrbRosInferenceNode         : QNN HTP (.bin)  -> yolo_segment_tensor_output
         -> yoloe_seg_postprocess.py    : NMS + mask decode -> yoloe/detections
-        -> YoloSegOverlayNode (optional) -> yoloe/overlay
+                                        (+ per-class-coloured yoloe/overlay with
+                                         enable_overlay:=true overlay_mode:=class)
+        -> YoloSegOverlayNode (overlay_mode:=stock) -> yoloe/overlay (all red)
 
     The .bin must be an AI Hub `yoloe_seg` qnn_context_binary compiled for the
     RB3 Gen 2 (QCS6490, Hexagon V68). Bundled /opt/model/*.bin files are
@@ -192,30 +235,6 @@ def generate_launch_description():
     is baked into the .bin at export time (--prompt-text); label_file must list
     the same classes in the same order.
     """
-    label_file = LaunchConfiguration("label_file")
-    quant_params_file = LaunchConfiguration("quant_params_file")
-    score_thres = LaunchConfiguration("score_thres")
-    iou_thres = LaunchConfiguration("iou_thres")
-    use_sim_time = LaunchConfiguration("use_sim_time")
-
-    postprocess = ExecuteProcess(
-        cmd=[
-            "python3",
-            PathJoinSubstitution(
-                [FindPackageShare("QB3rt"), "scripts", "yoloe_seg_postprocess.py"]
-            ),
-            "--ros-args",
-            "-p", "input_topic:=yolo_segment_tensor_output",
-            "-p", "output_topic:=yoloe/detections",
-            "-p", ["label_file:=", label_file],
-            "-p", ["quant_params_file:=", quant_params_file],
-            "-p", ["score_thres:=", score_thres],
-            "-p", ["iou_thres:=", iou_thres],
-            "-p", ["use_sim_time:=", use_sim_time],
-        ],
-        output="screen",
-    )
-
     return LaunchDescription(
         [
             DeclareLaunchArgument(
@@ -253,6 +272,13 @@ def generate_launch_description():
             DeclareLaunchArgument("score_thres", default_value="0.25"),
             DeclareLaunchArgument("iou_thres", default_value="0.45"),
             DeclareLaunchArgument("enable_overlay", default_value="false"),
+            DeclareLaunchArgument(
+                "overlay_mode",
+                default_value="class",
+                description="'class' renders per-class colours in the "
+                "postprocess script (slower); 'stock' uses Qualcomm's "
+                "single-colour YoloSegOverlayNode (faster).",
+            ),
             DeclareLaunchArgument("use_sim_time", default_value="false"),
             DeclareLaunchArgument(
                 "qairt",
@@ -263,6 +289,5 @@ def generate_launch_description():
                 "with lib/ and dsp/ subdirs.",
             ),
             OpaqueFunction(function=_nodes),
-            postprocess,
         ]
     )

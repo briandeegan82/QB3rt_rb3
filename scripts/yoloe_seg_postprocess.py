@@ -23,7 +23,9 @@ prompt_text baked into the model at export time. The vocabulary is fixed in the
 """
 
 import time
+from collections import deque
 
+import cv2
 import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
@@ -44,6 +46,15 @@ DTYPE_MAP = {0: np.uint8, 1: np.int8, 2: np.float32, 3: np.float64}
 
 MODEL_RES = 640  # export height/width
 PROTO_RES = 160  # mask_protos spatial size (MODEL_RES // 4)
+
+# Per-class overlay palette (RGB); index = class_idx % len.
+_PALETTE = [
+    (230, 25, 75), (60, 180, 75), (255, 225, 25), (0, 130, 200),
+    (245, 130, 48), (145, 30, 180), (70, 240, 240), (240, 50, 230),
+    (210, 245, 60), (250, 190, 212), (0, 128, 128), (220, 190, 255),
+    (170, 110, 40), (255, 250, 200), (128, 0, 0), (170, 255, 195),
+    (128, 128, 0), (255, 215, 180), (0, 0, 128), (128, 128, 128),
+]
 
 
 def _sigmoid(x):
@@ -84,6 +95,12 @@ class YoloeSegPostprocess(Node):
         self.declare_parameter("iou_thres", 0.45)
         self.declare_parameter("mask_thres", 0.5)
         self.declare_parameter("max_det", 50)
+        # Overlay rendering lives here, not in YoloSegOverlayNode: that
+        # component draws every instance in one hardcoded colour. Empty
+        # overlay_topic keeps this a pure detections node.
+        self.declare_parameter("image_topic", "")
+        self.declare_parameter("overlay_topic", "")
+        self.declare_parameter("overlay_alpha", 0.5)
 
         input_topic = self.get_parameter("input_topic").value
         output_topic = self.get_parameter("output_topic").value
@@ -131,6 +148,30 @@ class YoloeSegPostprocess(Node):
             TensorList, input_topic, self._on_tensors, qos
         )
 
+        self._overlay_alpha = float(self.get_parameter("overlay_alpha").value)
+        self._overlay_pub = None
+        self._image_topic = self.get_parameter("image_topic").value
+        overlay_topic = self.get_parameter("overlay_topic").value
+        if overlay_topic and self._image_topic:
+            self._overlay_pub = self.create_publisher(
+                Image, overlay_topic, qos
+            )
+            # Frames keyed by header stamp for exact-time pairing with the
+            # tensor msg; fall back to the newest frame if the stamp misses.
+            self._frames = deque(maxlen=15)
+            img_qos = QoSProfile(
+                depth=5,
+                history=HistoryPolicy.KEEP_LAST,
+                # BEST_EFFORT sub accepts both reliable and best-effort pubs.
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+            )
+            self.create_subscription(
+                Image, self._image_topic, self._on_image, img_qos
+            )
+            self.get_logger().info(
+                f"overlay: {self._image_topic} -> {overlay_topic}"
+            )
+
         self._in_count = 0
         self._det_count = 0
         self._report_t = time.monotonic()
@@ -153,6 +194,62 @@ class YoloeSegPostprocess(Node):
             )
         self._in_count = self._det_count = 0
         self._report_t = time.monotonic()
+
+    def _on_image(self, msg: Image):
+        ch = {"rgb8": 3, "bgr8": 3, "mono8": 1}.get(msg.encoding)
+        if ch is None or msg.step != msg.width * ch:
+            return
+        arr = np.frombuffer(bytes(msg.data), dtype=np.uint8)
+        arr = arr.reshape(msg.height, msg.width, ch)
+        if ch == 1:
+            arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB)
+        elif msg.encoding == "bgr8":
+            arr = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
+        stamp = (msg.header.stamp.sec, msg.header.stamp.nanosec)
+        self._frames.append((stamp, arr))
+
+    def _find_frame(self, stamp):
+        key = (stamp.sec, stamp.nanosec)
+        for s, f in reversed(self._frames):
+            if s == key:
+                return f
+        return self._frames[-1][1] if self._frames else None
+
+    def _draw_overlay(self, frame, dets):
+        img = frame.copy()
+        h, w = img.shape[:2]
+        for x1, y1, x2, y2, ci, score, name, mask in dets:
+            color = _PALETTE[ci % len(_PALETTE)]
+            # Resize the full 160x160 proto mask to the image and blend the
+            # class colour in where it fires.
+            m = cv2.resize(
+                mask, (w, h), interpolation=cv2.INTER_NEAREST
+            ) > 0
+            img[m] = (
+                img[m] * (1.0 - self._overlay_alpha)
+                + np.asarray(color) * self._overlay_alpha
+            ).astype(np.uint8)
+            ix1, iy1, ix2, iy2 = (
+                int(round(v)) for v in (x1 * w / MODEL_RES,
+                                       y1 * h / MODEL_RES,
+                                       x2 * w / MODEL_RES,
+                                       y2 * h / MODEL_RES)
+            )
+            cv2.rectangle(img, (ix1, iy1), (ix2, iy2), color, 2)
+            text = f"{name}: {score:.2f}"
+            (tw, th), _ = cv2.getTextSize(
+                text, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1
+            )
+            ty = max(th + 4, iy1)
+            cv2.rectangle(
+                img, (ix1, ty - th - 4), (ix1 + tw + 4, ty), color, -1
+            )
+            cv2.putText(
+                img, text, (ix1 + 2, ty - 2),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1,
+                cv2.LINE_AA,
+            )
+        return img
 
     def _decode(self, tensor):
         dt = DTYPE_MAP.get(tensor.data_type)
@@ -199,7 +296,15 @@ class YoloeSegPostprocess(Node):
                 )
             return
 
-        keep = scores >= self._score_thres
+        # Anchor regression is not clipped on-device: boxes land a few px
+        # outside the 640x640 model frame (and NaN occasionally). The
+        # YoloSegOverlayNode TLBR check throws on out-of-range boxes, which
+        # aborts the whole container — clip here and drop empty results.
+        boxes = np.clip(boxes, 0.0, float(MODEL_RES))
+        bw = boxes[:, 2] - boxes[:, 0]
+        bh = boxes[:, 3] - boxes[:, 1]
+
+        keep = (scores >= self._score_thres) & (bw >= 1.0) & (bh >= 1.0)
         idx = np.nonzero(keep)[0]
         if idx.size == 0:
             return
@@ -218,12 +323,14 @@ class YoloeSegPostprocess(Node):
 
         out = Detection2DWithMaskArray()
         out.header = msg.header
+        dets = []
         for i in kept:
             x1, y1, x2, y2 = boxes[i]
             det = Detection2D()
             hyp = ObjectHypothesisWithPose()
             ci = int(classes[i])
-            hyp.hypothesis.class_id = self._names.get(ci, str(ci))
+            name = self._names.get(ci, str(ci))
+            hyp.hypothesis.class_id = name
             hyp.hypothesis.score = float(scores[i])
             det.results.append(hyp)
             det.bbox.center.position.x = float((x1 + x2) / 2)
@@ -235,8 +342,13 @@ class YoloeSegPostprocess(Node):
             dm.header = msg.header
             dm.detection = det
 
-            # mask = sigmoid(coeffs . protos), in proto space (160x160),
-            # cropped to the box mapped from the 640 frame.
+            # mask = sigmoid(coeffs . protos), in proto space (160x160).
+            # YoloSegOverlayNode builds cv::Mat(mask_res) over
+            # instance_mask.data and reads mask_res*mask_res bytes
+            # unconditionally — a box-cropped mask is read out of bounds
+            # (red garbage over the frame, or a segfault on a tiny buffer).
+            # Emit the full proto frame, zeroed outside the box mapped
+            # from the 640 frame.
             mask = _sigmoid(coeffs[i] @ protos_flat).reshape(
                 PROTO_RES, PROTO_RES
             )
@@ -245,21 +357,34 @@ class YoloeSegPostprocess(Node):
             py1 = int(max(0, np.floor(y1 * s)))
             px2 = int(min(PROTO_RES, np.ceil(x2 * s)))
             py2 = int(min(PROTO_RES, np.ceil(y2 * s)))
-            crop = mask[py1:py2, px1:px2]
+            full = np.zeros((PROTO_RES, PROTO_RES), dtype=np.uint8)
+            full[py1:py2, px1:px2] = (
+                (mask[py1:py2, px1:px2] > self._mask_thres).astype(np.uint8)
+                * 255
+            )
             img = Image()
             img.header = msg.header
             img.encoding = "mono8"
-            if crop.size:
-                img.height, img.width = crop.shape
-                img.step = crop.shape[1]
-                img.data = (crop > self._mask_thres).astype(np.uint8).tobytes()
-                # scale 0/1 -> 0/255
-                img.data = (np.frombuffer(img.data, np.uint8) * 255).tobytes()
+            img.height = img.width = img.step = PROTO_RES
+            img.data = full.tobytes()
             dm.instance_mask = img
             out.array.append(dm)
+            if self._overlay_pub is not None:
+                dets.append((x1, y1, x2, y2, ci, float(scores[i]), name, full))
 
         self._det_count += len(out.array)
         self._pub.publish(out)
+
+        if self._overlay_pub is not None and dets:
+            frame = self._find_frame(msg.header.stamp)
+            if frame is not None:
+                ov = Image()
+                ov.header = msg.header
+                ov.encoding = "rgb8"
+                ov.height, ov.width = frame.shape[:2]
+                ov.step = ov.width * 3
+                ov.data = self._draw_overlay(frame, dets).tobytes()
+                self._overlay_pub.publish(ov)
 
 
 def main(args=None):

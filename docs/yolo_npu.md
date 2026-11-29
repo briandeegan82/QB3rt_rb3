@@ -11,7 +11,9 @@ IMX577 colour camera (camera_id 0, 1920x1080@30, NV12, cam0_stream1)
   -> /yolo_segment_tensor_output  (TensorList, 5 uint8 tensors)
   -> scripts/yoloe_seg_postprocess.py  (dequant -> per-class NMS -> mask decode)
   -> /yoloe/detections  (Detection2DWithMaskArray)
-  -> optional YoloSegOverlayNode -> /yoloe/overlay
+  -> overlay (enable_overlay:=true), picked by overlay_mode:
+       class (default) postprocess draws per-class colours -> /yoloe/overlay (rgb8)
+       stock             YoloSegOverlayNode (all red)       -> /yoloe/overlay (bgr8)
 ```
 
 Run:
@@ -26,6 +28,36 @@ ros2 launch QB3rt yolo_npu.launch.py \
 `enable_camera:=false` if `cam0_stream1` is already published elsewhere.
 `qairt:=auto` is the default: the launch uses `/opt/qairt-2.50` when it is
 installed, else the system runtime (see the side-by-side section below).
+
+## Overlay (`enable_overlay:=true`)
+
+`overlay_mode` picks who draws `/yoloe/overlay`:
+
+- `class` (default) — `yoloe_seg_postprocess.py` subscribes `resized_image`,
+  pairs frames to detections by exact header stamp, alpha-blends a per-class
+  colour (20-entry palette, `class_idx % 20`), draws box + `name: score` tag,
+  and publishes `rgb8`. ~10 Hz on unit hardware — a bit slower than stock.
+- `stock` — Qualcomm's `YoloSegOverlayNode` composable node. Faster
+  (~11.6 Hz, C++ intra-process image path) but every instance is drawn in
+  one hardcoded red — the component has no palette or class lookup at all
+  (mask pixels get `B=0,G=0,R=255`; box `Scalar`s are `.rodata` constants).
+
+Two latent contract requirements the postprocess satisfies for either
+overlay (found by crashing `YoloSegOverlayNode` on qb3rt-20, 2026-11-29):
+
+- **Boxes must be clipped to the 640x640 model frame.** The AI Hub export's
+  anchor regression emits a few px outside (e.g. `x1=-6.4, x2=640.6`) and
+  occasionally NaN. The stock overlay validates TLBR against `target_res`
+  and throws `std::invalid_argument`, aborting the whole component
+  container (camera + preprocess + inference die with it). A box fully
+  outside also produced a `0x0` mask → SIGSEGV in `draw_inplace`. The
+  postprocess clips and drops sub-1px results before publishing.
+- **`instance_mask.data` must be a full `mask_res` (160x160) frame.**
+  `YoloSegOverlayNode` wraps the buffer in `cv::Mat(mask_res)` and reads
+  `160*160` bytes unconditionally — a box-cropped mask is an out-of-bounds
+  read (garbage tint over the image, or SIGSEGV on a tiny buffer). The
+  postprocess emits the full proto frame zeroed outside the box, matching
+  the stock postprocessor's `crop_masks` behaviour.
 
 ## Model artifacts
 

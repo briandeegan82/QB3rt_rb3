@@ -15,6 +15,16 @@
   vars:
     qb3rt_restart_profile: ""
   tasks:
+    # The yolo_npu class-colour overlay (overlay_mode:=class) renders in
+    # yoloe_seg_postprocess.py with cv2. python3-opencv is on the golden
+    # image, but keep the dep explicit so a bare unit still deploys clean.
+    - name: Ensure python3-opencv for the yoloe overlay postprocess
+      ansible.builtin.apt:
+        name: python3-opencv
+        state: present
+        update_cache: true   # stale index pins superseded versions -> 404 fetch
+      become: true
+
     - name: Stop the stack before replacing its files
       ansible.builtin.command: /usr/local/bin/qb3rt-down --force
       register: qb3rt_deploy_down
