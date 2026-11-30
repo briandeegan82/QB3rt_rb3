@@ -456,7 +456,12 @@ class CmdVelBridge(Node):
 
     def _drive(self, v_l, v_r):
         """Per-wheel speeds -> conditioned motor fractions, sent to the rover."""
-        trim = self._trim_at((v_l + v_r) / 2.0)
+        # straight_trim corrects forward veer; during counter-rotation (pivot)
+        # it just shaves torque off one side — skip it when the wheels oppose.
+        if (v_l > 0) == (v_r > 0):
+            trim = self._trim_at((v_l + v_r) / 2.0)
+        else:
+            trim = 0.0
         left = self._feedforward(v_l * (1.0 - trim))
         right = self._feedforward(v_r * (1.0 + trim))
         if self._drive_inverted:

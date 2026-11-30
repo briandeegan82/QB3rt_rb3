@@ -54,12 +54,14 @@ controller_server:
       # Forgiving for a slow skid-steer in tight spaces: only 0.1 m of progress
       # required within a longer window (stock 0.5 m / 10 s was too aggressive and
       # tripped "Failed to make progress" when the robot crept).
-      # 8.0 (was 15.0, shortened 2026-07-14 for parity with laptop/
-      # nav2_laptop.yaml): even the slowest realistic creep covers 0.1 m well
-      # within 8 s, so this stays safe against the false-trip concern above
-      # while catching a stuck/oscillating robot roughly twice as fast.
+      # 30.0 (was 8.0, raised 2026-11-29): SimpleProgressChecker measures
+      # TRANSLATION only (pose_distance ignores yaw), so an in-place pivot
+      # counts as zero progress. At the measured ~0.2 rad/s carpet spin rate
+      # a 180 deg pivot needs ~16 s; anything over ~90 deg was being killed
+      # mid-turn by "Failed to make progress" -> recovery. 30 s covers the
+      # slowest pivot with margin; still trips a truly stuck robot.
       required_movement_radius: 0.1
-      movement_time_allowance: 8.0
+      movement_time_allowance: 30.0
     general_goal_checker:
       stateful: True
       plugin: "nav2_controller::SimpleGoalChecker"
@@ -79,7 +81,20 @@ controller_server:
     FollowPath:
       plugin: "nav2_rotation_shim_controller::RotationShimController"
       primary_controller: "nav2_regulated_pure_pursuit_controller::RegulatedPurePursuitController"
-      angular_dist_threshold: 0.785
+      # 1.5 rad (was 0.785): only near-U-turns trigger the shim's hard
+      # in-place pivot — the carpet spin rate is ~0.2 rad/s, so every >45 deg
+      # correction used to become a 15 s+ scrub. Mid-size heading errors now
+      # go to RPP as rolling arcs, which cost far less track scrub.
+      angular_dist_threshold: 1.5
+      # false (2026-11-29): DEADLOCK FIX. With closed_loop:=true the pivot
+      # command slews from the MEASURED yaw rate (±max_angular_accel*dt
+      # ≈ ±0.21 rad/s per cycle). On carpet the robot can't break static
+      # friction at the ~37% PWM that 0.21 rad/s requests, so measured
+      # omega stays 0 and the command is pinned at ±0.21 forever —
+      # a goal sits defined while the unit never moves. With false the
+      # slew ramps from the last COMMANDED value -> reaches the full
+      # 1.2 rad/s -> 100% PWM -> actually turns.
+      closed_loop: false
       forward_sampling_distance: 0.5
       rotate_to_heading_angular_vel: 1.2
       max_angular_accel: 3.2
@@ -112,13 +127,10 @@ controller_server:
       # 2026-07-14 "no valid path found" failure this caused on the Smac side.
       regulated_linear_scaling_min_radius: 0.5
       regulated_linear_scaling_min_speed: 0.10
-      # true (was false, changed 2026-07-14 to match laptop/nav2_laptop.yaml's
-      # DUBIN->REEDS_SHEPP switch): NavfnPlanner is kinematics-agnostic so it
-      # doesn't itself avoid reversing, but RPP can still choose a short
-      # reverse over a wide loop when a goal's heading differs sharply from
-      # the direct line. Reverse driving is symmetric in the calibrated
-      # bridge (offline-tested) but not yet road-tested in reverse.
-      allow_reversing: true
+      # false (reverted 2026-11-29): rear-facing lidar leaves a blind arc
+      # astern and the FootprintApproach polygon is the only guard — no
+      # blind-spot reversing until it's been road-tested.
+      allow_reversing: false
       max_robot_pose_search_dist: 10.0
       use_interpolation: true
 
