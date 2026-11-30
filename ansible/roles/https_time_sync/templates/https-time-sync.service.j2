@@ -6,4 +6,9 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/https-time-sync
+# Plain run first: MAX_DIFF_SECONDS still guards the periodic re-syncs
+# (clock already sane => the diff check can catch a bad source). If that
+# run rejects every source, retry with --bootstrap: a unit with no RTC
+# battery boots to a fixed build-time epoch months/years stale, so the
+# diff can never pass and bootstrap is the only way it self-heals.
+ExecStart=/bin/bash -c '/usr/local/sbin/https-time-sync || /usr/local/sbin/https-time-sync --bootstrap'
